@@ -412,7 +412,7 @@ get_usage(zfs_help_t idx)
 		return ("\tredact <snapshot> <bookmark> "
 		    "<redaction_snapshot> ...\n");
 	case HELP_REWRITE:
-		return ("\trewrite [-CPSrvx] [-o <offset>] "
+		return ("\trewrite [-CPSWrvx] [-o <offset>] "
 		    "[-l <length>] <directory|file ...>\n");
 	case HELP_JAIL:
 		return ("\tjail <jailid|jailname> <filesystem>\n");
@@ -8374,6 +8374,25 @@ zfs_do_bookmark(int argc, char **argv)
 		goto usage;
 	}
 
+	/*
+	 * With -r the bookmarks are created on the source snapshot's dataset
+	 * and its descendants, so the new bookmark must name that same
+	 * dataset.  Anything else would silently create bookmarks somewhere
+	 * other than where the user asked.
+	 */
+	if (recursive) {
+		size_t srclen = strchr(source, '@') - source;
+		size_t booklen = strchr(bookname, '#') - bookname;
+
+		if (srclen != booklen ||
+		    strncmp(source, bookname, srclen) != 0) {
+			(void) fprintf(stderr, "cannot create bookmark '%s': "
+			    "recursive bookmarks (-r) must be created on the "
+			    "source snapshot's dataset\n", bookname);
+			return (1);
+		}
+	}
+
 	/* test the source exists */
 	zfs_handle_t *zhp;
 	zhp = zfs_open(g_zfs, source, source_type);
@@ -9199,7 +9218,7 @@ zfs_do_rewrite(int argc, char **argv)
 	zfs_rewrite_args_t args;
 	memset(&args, 0, sizeof (args));
 
-	while ((c = getopt(argc, argv, "CPSl:o:rvx")) != -1) {
+	while ((c = getopt(argc, argv, "CPSWl:o:rvx")) != -1) {
 		switch (c) {
 		case 'C':
 			args.flags |= ZFS_REWRITE_SKIP_BRT;
@@ -9209,6 +9228,9 @@ zfs_do_rewrite(int argc, char **argv)
 			break;
 		case 'S':
 			args.flags |= ZFS_REWRITE_SKIP_SNAPSHOT;
+			break;
+		case 'W':
+			args.flags |= ZFS_REWRITE_SKIP_CURRENT;
 			break;
 		case 'l':
 			args.len = strtoll(optarg, NULL, 0);

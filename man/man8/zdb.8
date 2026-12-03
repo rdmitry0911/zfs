@@ -15,7 +15,7 @@
 .\" Copyright (c) 2017 Lawrence Livermore National Security, LLC.
 .\" Copyright (c) 2017 Intel Corporation.
 .\"
-.Dd September 10, 2026
+.Dd October 20, 2026
 .Dt ZDB 8
 .Os
 .
@@ -100,6 +100,9 @@
 .Op Fl e Oo Fl V Oc Oo Fl p Ar path Oc Ns …
 .Op Fl U Ar cache
 .Ar poolname
+.Nm
+.Fl -anyraid-map
+.Ar poolname Op Ar vdev Ns …
 .
 .Sh DESCRIPTION
 The
@@ -441,6 +444,23 @@ Dump gang block header
 Dump indirect block
 .It Sy r
 Dump raw uninterpreted block data
+.It Sy t Ar txg
+Read the block as born in transaction group
+.Ar txg ,
+given in decimal digits.
+Give its physical birth, the second number of the
+.Sy B=
+field that
+.Fl ddddd
+prints: the layout follows the physical birth, which differs from the logical
+birth, the first number, for a block that deduplication or block cloning
+shares, or that
+.Nm zfs Cm rewrite Fl P
+has rewritten.
+On a RAID-Z vdev that has been expanded, or has parity epochs
+.Pq see Xr zpool-features 7 ,
+this selects the width and parity the block was written with.
+Without this flag, the block is read with the first layout of the vdev.
 .It Sy v
 Verbose output for guessing compression algorithm
 .El
@@ -465,6 +485,8 @@ Display histograms of per-vdev BRT refcounts.
 Dump the contents of the block reference tables.
 .It Fl u , -uberblock
 Display the current uberblock.
+.It Fl -anyraid-map
+Display information about the mappings of one or all anyraid vdevs in the pool.
 .El
 .Pp
 Other options:
@@ -594,7 +616,11 @@ on success,
 .Sy 1
 if a fatal error occurs,
 .Sy 2
-if invalid command line options were specified, or
+if invalid command line options were specified or the block traversal of
+.Fl b
+or
+.Fl c
+found leaked space, or
 .Sy 3
 if on-disk corruption was detected, but was not fatal.
 .Sh EXAMPLES

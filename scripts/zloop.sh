@@ -38,7 +38,7 @@ function usage
 	cat >&2 <<EOF
 
 $0 [-hlM] [-c <dump directory>] [-f <vdev directory>]
-  [-m <max core dumps>] [-s <vdev size>] [-t <timeout>]
+  [-m <max core dumps>] [-s <vdev size>] [-S <seed>] [-t <timeout>]
   [-I <max iterations>] [-- [extra ztest parameters]]
 
   This script runs ztest repeatedly with randomized arguments.
@@ -56,6 +56,8 @@ $0 [-hlM] [-c <dump directory>] [-f <vdev directory>]
         A hostid is exported through ZFS_HOSTID for those runs.
     -m  Max number of core dumps to allow before exiting.
     -s  Size of vdev devices.
+    -S  Seed for the randomized arguments and the ztest seed of
+        every iteration. If not provided, a random seed is used.
     -t  Total time to loop for, in seconds. If not provided,
         zloop runs forever.
     -I  Max number of iterations to loop before exiting.
@@ -199,12 +201,14 @@ coremax=0
 symlink=0
 iterations=0
 multihost=0
-while getopts ":ht:m:I:s:c:f:lM" opt; do
+seed=$RANDOM
+while getopts ":ht:m:I:s:S:c:f:lM" opt; do
 	case $opt in
 		t ) [[ $OPTARG -gt 0 ]] && timeout=$OPTARG ;;
 		m ) [[ $OPTARG -gt 0 ]] && coremax=$OPTARG ;;
 		I ) [[ -n $OPTARG ]] && iterations=$OPTARG ;;
 		s ) [[ -n $OPTARG ]] && size=$OPTARG ;;
+		S ) [[ -n $OPTARG ]] && seed=$OPTARG ;;
 		c ) [[ -n $OPTARG ]] && coredir=$OPTARG ;;
 		f ) [[ -n $OPTARG ]] && basedir=$(readlink -f "$OPTARG") ;;
 		l ) symlink=1 ;;
@@ -244,6 +248,11 @@ fi
 
 or_die rm -f ztest.history ztest.zdb ztest.cores
 
+# Every RANDOM below is drawn from this seed. The -J seed handed to each
+# ztest run is drawn from it too, so one integer reproduces the whole loop.
+RANDOM=$seed
+echo "zloop seed: $seed" | tee -a ztest.history ztest.out
+
 ztrc=0		# ztest return value
 foundcrashes=0	# number of crashes found so far
 starttime=$(date +%s)
@@ -272,13 +281,14 @@ while (( timeout == 0 )) || (( curtime <= (starttime + timeout) )); do
 	draid_data=0
 	draid_spares=0
 	expand=0
+	epochs=0
 
 	# randomly use special classes
 	class="special=random"
 
-	# choose between four types of configs
-	# (basic, raidz mix, raidz expansion, and draid mix)
-	case $((RANDOM % 4)) in
+	# choose between five types of configs (basic, raidz mix,
+	# raidz expansion, draid mix, and raidz parity epochs)
+	case $((RANDOM % 5)) in
 
 	# basic mirror configuration
 	0)	parity=1
@@ -324,6 +334,24 @@ while (( timeout == 0 )) || (( curtime <= (starttime + timeout) )); do
 		vdevs=$((RANDOM % 3))
 		raid_type="draid"
 		;;
+
+	# raidz whose parity changes during the run (one or more top-level
+	# raidz vdevs, never expanded: the parity-epoch tables live on them)
+	4)	mirrors=0
+		vdevs=$(((RANDOM % 3) + 1))
+		raid_children=$(((RANDOM % 5) + (parity * 2) + 1))
+		raid_type="raidz"
+		epochs=1
+
+		# 1/3 of the time use the dedicated '-W' test instead, which
+		# runs its checks by itself and ends the run with them
+		if [[ $((RANDOM % 3)) -eq 0 ]]; then
+			zopt="$zopt -W"
+		else
+			zopt="$zopt -Z"
+		fi
+		;;
+
 	*)
 		# avoid shellcheck SC2249
 		;;
@@ -341,13 +369,23 @@ while (( timeout == 0 )) || (( curtime <= (starttime + timeout) )); do
 	zopt="$zopt -s $size"
 	zopt="$zopt -f $workdir"
 
+	# ztest takes a 64 hex digit seed
+	ztest_seed=""
+	for _ in $(seq 16); do
+		printf -v h '%04x' "$RANDOM"
+		ztest_seed+=$h
+	done
+	zopt="$zopt -J $ztest_seed"
+
 	#
 	# Exercise multihost on a fraction of the iterations rather than all
 	# of them: -M suppresses roughly a dozen other ztest operations, so
 	# running it everywhere would remove that coverage from the loop.
 	# A raidz expansion run is skipped because ztest forces -M off for
 	# one, which would spend a multihost iteration on a run that does
-	# no multihost testing.
+	# no multihost testing.  A parity epoch run is skipped too: -W forces
+	# -M off as well, and under -Z multihost would suppress the fault
+	# injection that run exists to mix with the parity epochs.
 	#
 	# ztest needs a non-zero hostid to set the multihost property, and
 	# ZFS_HOSTID provides one without creating /etc/hostid, which the ZTS
@@ -355,7 +393,8 @@ while (( timeout == 0 )) || (( curtime <= (starttime + timeout) )); do
 	#
 	if [[ $multihost -eq 1 ]]; then
 		unset ZFS_HOSTID
-		if [[ $expand -eq 0 ]] && [[ $((RANDOM % 5)) -eq 0 ]]; then
+		if [[ $expand -eq 0 ]] && [[ $epochs -eq 0 ]] &&
+		   [[ $((RANDOM % 5)) -eq 0 ]]; then
 			zopt="$zopt -M"
 			export ZFS_HOSTID=$((RANDOM + 1))
 		fi

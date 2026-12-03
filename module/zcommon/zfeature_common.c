@@ -763,6 +763,11 @@ zpool_feature_init(void)
 	    "Support for raidz expansion",
 	    ZFEATURE_FLAG_MOS, ZFEATURE_TYPE_BOOLEAN, NULL, sfeatures);
 
+	zfeature_register(SPA_FEATURE_RAIDZ_PARITY_EPOCHS,
+	    "org.openzfs:raidz_parity_epochs", "raidz_parity_epochs",
+	    "Support for persisted mixed-parity RAIDZ layout epochs",
+	    ZFEATURE_FLAG_MOS, ZFEATURE_TYPE_BOOLEAN, NULL, sfeatures);
+
 	zfeature_register(SPA_FEATURE_FAST_DEDUP,
 	    "com.klarasystems:fast_dedup", "fast_dedup",
 	    "Support for advanced deduplication",
@@ -811,6 +816,10 @@ zpool_feature_init(void)
 		    ZFEATURE_FLAG_READONLY_COMPAT | ZFEATURE_FLAG_PER_DATASET,
 		    ZFEATURE_TYPE_BOOLEAN, physical_rewrite_deps, sfeatures);
 	}
+
+	zfeature_register(SPA_FEATURE_ANYRAID,
+	    "com.klarasystems:anyraid", "anyraid", "Support for anyraid VDEV",
+	    ZFEATURE_FLAG_MOS, ZFEATURE_TYPE_BOOLEAN, NULL, sfeatures);
 
 	zfs_mod_list_supported_free(sfeatures);
 }

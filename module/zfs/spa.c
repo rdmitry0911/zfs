@@ -59,6 +59,7 @@
 #include <sys/vdev_disk.h>
 #include <sys/vdev_raidz.h>
 #include <sys/vdev_draid.h>
+#include <sys/vdev_anyraid.h>
 #include <sys/metaslab.h>
 #include <sys/metaslab_impl.h>
 #include <sys/mmp.h>
@@ -1832,7 +1833,9 @@ spa_activate(spa_t *spa, spa_mode_t mode)
 	mutex_enter(&spa->spa_proc_lock);
 	ASSERT(spa->spa_proc_state == SPA_PROC_NONE);
 	ASSERT(spa->spa_proc == &p0);
+#ifdef HAVE_SPA_THREAD
 	spa->spa_did = 0;
+#endif
 
 #ifdef HAVE_SPA_THREAD
 	/* Only create a process if we're going to be around a while. */
@@ -2035,6 +2038,7 @@ spa_deactivate(spa_t *spa)
 	ASSERT(spa->spa_proc == &p0);
 	mutex_exit(&spa->spa_proc_lock);
 
+#ifdef HAVE_SPA_THREAD
 	/*
 	 * We want to make sure spa_thread() has actually exited the ZFS
 	 * module, so that the module can't be unloaded out from underneath
@@ -2044,6 +2048,7 @@ spa_deactivate(spa_t *spa)
 		thread_join(spa->spa_did);
 		spa->spa_did = 0;
 	}
+#endif
 
 	spa_deactivate_os(spa);
 
@@ -5043,6 +5048,78 @@ spa_ld_select_uberblock(spa_t *spa, spa_import_type_t type)
 	return (0);
 }
 
+/*
+ * The config we were given can be older than the labels: the cachefile is
+ * rewritten some txgs after a change of the vdev tree has reached the labels
+ * and the MOS config, so a crash in between leaves a cachefile that describes
+ * a top-level vdev as it was before the change.  The MOS of the selected
+ * uberblock was written with the RAID-Z layout described by the newest label
+ * of the vdev not written after that uberblock.  Where that label is newer
+ * than the config, take the layout from it, so that the MOS can be read; the
+ * MOS config then replaces this vdev tree.  Returns whether it took one.
+ */
+static boolean_t
+spa_ld_label_layout(spa_t *spa)
+{
+	vdev_t *rvd = spa->spa_root_vdev;
+	uint64_t ub_txg = spa->spa_uberblock.ub_txg;
+	boolean_t taken = B_FALSE;
+
+	/* A device scan passes a config of txg 0, made from the labels. */
+	if (spa->spa_config_txg == 0)
+		return (B_FALSE);
+
+	spa_config_enter(spa, SCL_ALL, FTAG, RW_WRITER);
+	for (uint64_t c = 0; c < rvd->vdev_children; c++) {
+		vdev_t *tvd = rvd->vdev_child[c];
+		nvlist_t *label;
+		nvlist_t *nv;
+		uint64_t label_txg;
+		boolean_t changed = B_FALSE;
+		const char *why = NULL;
+
+		if (tvd->vdev_ops != &vdev_raidz_ops)
+			continue;
+
+		/*
+		 * A parity-epoch table grows at the width of the config, with
+		 * no expansion state to tell, so what tells whether a label is
+		 * worth reading is its txg: only the leaves that showed
+		 * vdev_validate() a label newer than the config are read.
+		 */
+		label = vdev_top_label_read_config(tvd, ub_txg,
+		    spa->spa_config_txg);
+		if (label == NULL)
+			continue;
+
+		label_txg = fnvlist_lookup_uint64(label, ZPOOL_CONFIG_POOL_TXG);
+		if (nvlist_lookup_nvlist(label, ZPOOL_CONFIG_VDEV_TREE,
+		    &nv) != 0)
+			why = "it has no vdev tree";
+		else
+			(void) vdev_raidz_config_from_label(tvd, nv, &changed,
+			    &why);
+		if (changed) {
+			spa_load_note(spa, "vdev %llu: using the RAID-Z layout "
+			    "of its label of txg %llu, newer than the config "
+			    "(txg %llu)", (u_longlong_t)tvd->vdev_id,
+			    (u_longlong_t)label_txg,
+			    (u_longlong_t)spa->spa_config_txg);
+			taken = B_TRUE;
+		} else if (why != NULL) {
+			spa_load_note(spa, "vdev %llu: not using its label of "
+			    "txg %llu, newer than the config (txg %llu): %s",
+			    (u_longlong_t)tvd->vdev_id,
+			    (u_longlong_t)label_txg,
+			    (u_longlong_t)spa->spa_config_txg, why);
+		}
+		nvlist_free(label);
+	}
+	spa_config_exit(spa, SCL_ALL, FTAG);
+
+	return (taken);
+}
+
 static int
 spa_ld_open_rootbp(spa_t *spa)
 {
@@ -5726,6 +5803,7 @@ spa_ld_load_vdev_metadata(spa_t *spa)
 	error = vdev_load(rvd);
 	if (error != 0) {
 		spa_load_failed(spa, "vdev_load failed [error=%d]", error);
+		vdev_raidz_load_info(rvd, spa->spa_load_info);
 		return (spa_vdev_err(rvd, VDEV_AUX_CORRUPT_DATA, error));
 	}
 
@@ -5927,7 +6005,8 @@ spa_ld_read_checkpoint_txg(spa_t *spa)
 }
 
 static int
-spa_ld_mos_init(spa_t *spa, spa_import_type_t type)
+spa_ld_mos_init(spa_t *spa, spa_import_type_t type,
+    boolean_t *update_config_cache)
 {
 	int error = 0;
 
@@ -5988,6 +6067,16 @@ spa_ld_mos_init(spa_t *spa, spa_import_type_t type)
 	error = spa_ld_select_uberblock(spa, type);
 	if (error != 0)
 		return (error);
+
+	/*
+	 * The labels of a pool being assembled from a split have not been
+	 * written yet, and its config is trusted anyway.  A config that a
+	 * label corrected is out of date wherever it came from, so have the
+	 * cachefile rewritten.
+	 */
+	if (type != SPA_IMPORT_ASSEMBLE && spa_ld_label_layout(spa) &&
+	    update_config_cache != NULL)
+		*update_config_cache = B_TRUE;
 
 	/*
 	 * Pass that uberblock to the dsl_pool layer which will open the root
@@ -6079,7 +6168,7 @@ spa_ld_checkpoint_rewind(spa_t *spa)
 				break;
 		}
 		error = vdev_config_sync(spa, svd, svdcount,
-		    spa->spa_first_txg);
+		    spa->spa_first_txg, VDEV_CONFIG_REWINDING_CHECKPOINT);
 		if (error == 0)
 			spa->spa_last_synced_guid = rvd->vdev_guid;
 		spa_config_exit(spa, SCL_ALL, FTAG);
@@ -6105,7 +6194,7 @@ spa_ld_mos_with_trusted_config(spa_t *spa, spa_import_type_t type,
 	 * select an uberblock, and use that uberblock to open
 	 * the MOS.
 	 */
-	error = spa_ld_mos_init(spa, type);
+	error = spa_ld_mos_init(spa, type, update_config_cache);
 	if (error != 0)
 		return (error);
 
@@ -6124,7 +6213,7 @@ spa_ld_mos_with_trusted_config(spa_t *spa, spa_import_type_t type,
 		 */
 		spa_ld_prepare_for_reload(spa);
 		spa_load_note(spa, "RELOADING");
-		error = spa_ld_mos_init(spa, type);
+		error = spa_ld_mos_init(spa, type, update_config_cache);
 		if (error != 0)
 			return (error);
 
@@ -6354,6 +6443,14 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 		 * Traverse the ZIL and claim all blocks.
 		 */
 		spa_ld_claim_log_blocks(spa);
+
+		/*
+		 * Have the first txg rewrite the labels of the raidz vdevs
+		 * that may describe another layout.  Not from vdev_load(): a
+		 * load that fails after it frees the vdevs without syncing,
+		 * and they must not be dirty then.
+		 */
+		vdev_raidz_dirty_stale_labels(spa);
 
 		/*
 		 * Kick-off the syncing thread.
@@ -7295,6 +7392,7 @@ spa_create(const char *pool, nvlist_t *nvroot, nvlist_t *props,
 	boolean_t has_allocclass;
 	boolean_t has_draid;
 	boolean_t has_draid_fdomains;
+	boolean_t has_anyraid;
 	spa_feature_t feat;
 	const char *feat_name;
 	const char *poolname;
@@ -7343,6 +7441,7 @@ spa_create(const char *pool, nvlist_t *nvroot, nvlist_t *props,
 	has_allocclass = B_FALSE;
 	has_draid = B_FALSE;
 	has_draid_fdomains = B_FALSE;
+	has_anyraid = B_FALSE;
 	for (nvpair_t *elem = nvlist_next_nvpair(props, NULL);
 	    elem != NULL; elem = nvlist_next_nvpair(props, elem)) {
 		if (zpool_prop_feature(nvpair_name(elem))) {
@@ -7358,6 +7457,8 @@ spa_create(const char *pool, nvlist_t *nvroot, nvlist_t *props,
 				has_draid = B_TRUE;
 			if (feat == SPA_FEATURE_DRAID_FAIL_DOMAINS)
 				has_draid_fdomains = B_TRUE;
+			if (feat == SPA_FEATURE_ANYRAID)
+				has_anyraid = B_TRUE;
 		}
 	}
 
@@ -7424,6 +7525,8 @@ spa_create(const char *pool, nvlist_t *nvroot, nvlist_t *props,
 	    (error = vdev_draid_spare_create(nvroot, rvd, &ndraid,
 	    &draid_nfgroup, 0)) == 0 &&
 	    (ndraid == 0 || has_draid || (error = SET_ERROR(ENOTSUP))) &&
+	    (vdev_anyraid_count(rvd) == 0 || has_anyraid ||
+	    (error = SET_ERROR(ENOTSUP))) &&
 	    (draid_nfgroup == 0 || has_draid_fdomains ||
 	    (error = SET_ERROR(ENOTSUP))) && error == 0 &&
 	    (error = spa_validate_aux(spa, nvroot, txg, VDEV_ALLOC_ADD)) == 0) {
@@ -7582,6 +7685,10 @@ spa_create(const char *pool, nvlist_t *nvroot, nvlist_t *props,
 
 	for (int i = 0; i < draid_nfgroup; i++)
 		spa_feature_incr(spa, SPA_FEATURE_DRAID_FAIL_DOMAINS, tx);
+
+	for (uint64_t i = 0; i < rvd->vdev_children; i++)
+		if (rvd->vdev_child[i]->vdev_ops == &vdev_anyraid_ops)
+			spa_feature_incr(spa, SPA_FEATURE_ANYRAID, tx);
 
 	dmu_tx_commit(tx);
 
@@ -7995,11 +8102,13 @@ spa_export_common(const char *pool, int new_state, nvlist_t **oldconfig,
 	 * The pool will be in core if it's openable, in which case we can
 	 * modify its state.  Objsets may be open only because they're dirty,
 	 * so we have to force it to sync before checking spa_refcnt.
+	 * Datasets that were just closed hold the pool until their
+	 * asynchronous eviction runs, so wait for that even when the pool
+	 * is not syncing (e.g. imported read-only).
 	 */
-	if (spa->spa_sync_on) {
+	if (spa->spa_sync_on)
 		txg_wait_synced(spa->spa_dsl_pool, 0);
-		spa_evicting_os_wait(spa);
-	}
+	spa_evicting_os_wait(spa);
 
 	/*
 	 * A pool cannot be exported or destroyed if there are active
@@ -8210,12 +8319,25 @@ spa_draid_fdomains_feature_incr(void *arg, dmu_tx_t *tx)
 }
 
 /*
+ * This is called as a synctask to increment the anyraid feature flag
+ */
+static void
+spa_anyraid_feature_incr(void *arg, dmu_tx_t *tx)
+{
+	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+	uint64_t nanyraid = (uint64_t)(uintptr_t)arg;
+
+	for (int i = 0; i < nanyraid; i++)
+		spa_feature_incr(spa, SPA_FEATURE_ANYRAID, tx);
+}
+
+/*
  * Add a device to a storage pool.
  */
 int
 spa_vdev_add(spa_t *spa, nvlist_t *nvroot, boolean_t check_ashift)
 {
-	uint64_t txg, ndraid = 0, draid_nfgroup = 0;
+	uint64_t txg, ndraid = 0, draid_nfgroup = 0, nanyraid = 0;
 	int error;
 	vdev_t *rvd = spa->spa_root_vdev;
 	vdev_t *vd, *tvd;
@@ -8319,12 +8441,25 @@ spa_vdev_add(spa_t *spa, nvlist_t *nvroot, boolean_t check_ashift)
 		}
 	}
 
-	for (int c = 0; c < vd->vdev_children; c++) {
+	/*
+	 * Build one event per added top-level vdev while they are still
+	 * stable, and post them once the new configuration is in place.
+	 */
+	uint64_t nadded = vd->vdev_children;
+	sysevent_t **evs = NULL;
+
+	if (nadded > 0)
+		evs = kmem_zalloc(nadded * sizeof (sysevent_t *), KM_SLEEP);
+
+	for (uint64_t c = 0; c < nadded; c++) {
 		tvd = vd->vdev_child[c];
+		if (tvd->vdev_ops == &vdev_anyraid_ops)
+			nanyraid++;
 		vdev_remove_child(vd, tvd);
 		tvd->vdev_id = rvd->vdev_children;
 		vdev_add_child(rvd, tvd);
 		vdev_config_dirty(tvd);
+		evs[c] = spa_event_create(spa, tvd, NULL, ESC_ZFS_VDEV_ADD);
 	}
 
 	if (nspares != 0) {
@@ -8360,6 +8495,15 @@ spa_vdev_add(spa_t *spa, nvlist_t *nvroot, boolean_t check_ashift)
 
 		dmu_tx_commit(tx);
 	}
+	if (nanyraid > 0) {
+		dmu_tx_t *tx;
+
+		tx = dmu_tx_create_assigned(spa->spa_dsl_pool, txg);
+		dsl_sync_task_nowait(spa->spa_dsl_pool,
+		    spa_anyraid_feature_incr,
+		    (void *)(uintptr_t)nanyraid, tx);
+		dmu_tx_commit(tx);
+	}
 
 	/*
 	 * We have to be careful when adding new vdevs to an existing pool.
@@ -8378,8 +8522,13 @@ spa_vdev_add(spa_t *spa, nvlist_t *nvroot, boolean_t check_ashift)
 
 	spa_namespace_enter(FTAG);
 	spa_config_update(spa, SPA_CONFIG_UPDATE_POOL);
-	spa_event_notify(spa, NULL, NULL, ESC_ZFS_VDEV_ADD);
+	if (nadded == 0)
+		spa_event_notify(spa, NULL, NULL, ESC_ZFS_VDEV_ADD);
+	for (uint64_t c = 0; c < nadded; c++)
+		spa_event_post(evs[c]);
 	spa_namespace_exit(FTAG);
+	if (nadded > 0)
+		kmem_free(evs, nadded * sizeof (sysevent_t *));
 
 	return (0);
 }
@@ -8527,6 +8676,10 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 		return (spa_vdev_exit(spa, NULL, txg, ENODEV));
 
 	boolean_t raidz = oldvd->vdev_ops == &vdev_raidz_ops;
+	boolean_t anyraid = oldvd->vdev_ops == &vdev_anyraid_ops;
+
+	if (replacing && (raidz || anyraid))
+		return (spa_vdev_exit(spa, NULL, txg, ENOTSUP));
 
 	if (raidz) {
 		if (!spa_feature_is_enabled(spa, SPA_FEATURE_RAIDZ_EXPANSION))
@@ -8539,11 +8692,21 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 			return (spa_vdev_exit(spa, NULL, txg,
 			    ZFS_ERR_RAIDZ_EXPAND_IN_PROGRESS));
 		}
-	} else if (!oldvd->vdev_ops->vdev_op_leaf) {
+
+		/*
+		 * Expansion history cannot coexist with a parity-epoch table:
+		 * vdev_raidz_load() refuses a vdev that has both, so refuse to
+		 * create the history rather than strand the pool.
+		 */
+		if (vdev_raidz_has_parity_epochs(oldvd)) {
+			return (spa_vdev_exit(spa, NULL, txg,
+			    ZFS_ERR_VDEV_NOTSUP));
+		}
+	} else if (!anyraid && !oldvd->vdev_ops->vdev_op_leaf) {
 		return (spa_vdev_exit(spa, NULL, txg, ENOTSUP));
 	}
 
-	if (raidz)
+	if (raidz || anyraid)
 		pvd = oldvd;
 	else
 		pvd = oldvd->vdev_parent;
@@ -8599,6 +8762,7 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 
 		if (tvd->vdev_ops != &vdev_mirror_ops &&
 		    tvd->vdev_ops != &vdev_root_ops &&
+		    tvd->vdev_ops != &vdev_anyraid_ops &&
 		    tvd->vdev_ops != &vdev_draid_ops) {
 			return (spa_vdev_exit(spa, newrootvd, txg, ENOTSUP));
 		}
@@ -8612,10 +8776,13 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 		 */
 		if (pvd->vdev_ops != &vdev_mirror_ops &&
 		    pvd->vdev_ops != &vdev_root_ops &&
-		    !raidz)
+		    !raidz && !anyraid)
 			return (spa_vdev_exit(spa, newrootvd, txg, ENOTSUP));
 
-		pvops = &vdev_mirror_ops;
+		if (anyraid)
+			pvops = &vdev_anyraid_ops;
+		else
+			pvops = &vdev_mirror_ops;
 	} else {
 		/*
 		 * Active hot spares can only be replaced by inactive hot
@@ -8657,8 +8824,19 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 	/*
 	 * Make sure the new device is big enough.
 	 */
-	vdev_t *min_vdev = raidz ? oldvd->vdev_child[0] : oldvd;
-	if (newvd->vdev_asize < vdev_get_min_asize(min_vdev))
+	if (newvd->vdev_asize < ((raidz || anyraid) ?
+	    vdev_get_min_attach_size(oldvd) : vdev_get_min_asize(oldvd)))
+		return (spa_vdev_exit(spa, newrootvd, txg, anyraid ? ENOLCK :
+		    EOVERFLOW));
+
+	/*
+	 * While a raidz vdev is being expanded, part of it still uses the
+	 * narrower pre-expansion layout, which needs more space per child.
+	 */
+	if (!raidz && oldvd->vdev_top->vdev_ops == &vdev_raidz_ops &&
+	    oldvd->vdev_top->vdev_rz_expanding &&
+	    newvd->vdev_asize <
+	    vdev_raidz_expand_child_min_asize(oldvd->vdev_top))
 		return (spa_vdev_exit(spa, newrootvd, txg, EOVERFLOW));
 
 	/*
@@ -8674,8 +8852,9 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 	 * RAIDZ-expansion-specific checks.
 	 */
 	if (raidz) {
-		if (vdev_raidz_attach_check(newvd) != 0)
-			return (spa_vdev_exit(spa, newrootvd, txg, ENOTSUP));
+		error = vdev_raidz_attach_check(oldvd);
+		if (error != 0)
+			return (spa_vdev_exit(spa, newrootvd, txg, error));
 
 		/*
 		 * Fail early if a child is not healthy or being replaced
@@ -8693,6 +8872,11 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 				    EADDRINUSE));
 			}
 		}
+	} else if (anyraid) {
+		if (oldvd->vdev_children == VDEV_ANYRAID_MAX_DISKS) {
+			return (spa_vdev_exit(spa, newrootvd, txg, EOVERFLOW));
+		}
+
 	}
 
 	if (raidz) {
@@ -8702,6 +8886,11 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 		 * move it to a spa_strdup-ed string.
 		 */
 		char *tmp = kmem_asprintf("raidz%u-%u",
+		    (uint_t)vdev_get_nparity(oldvd), (uint_t)oldvd->vdev_id);
+		oldvdpath = spa_strdup(tmp);
+		kmem_strfree(tmp);
+	} else if (anyraid) {
+		char *tmp = kmem_asprintf(VDEV_TYPE_ANYMIRROR "%u-%u",
 		    (uint_t)vdev_get_nparity(oldvd), (uint_t)oldvd->vdev_id);
 		oldvdpath = spa_strdup(tmp);
 		kmem_strfree(tmp);
@@ -8732,7 +8921,7 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 	 * If the parent is not a mirror, or if we're replacing, insert the new
 	 * mirror/replacing/spare vdev above oldvd.
 	 */
-	if (!raidz && pvd->vdev_ops != pvops) {
+	if (!raidz && !anyraid && pvd->vdev_ops != pvops) {
 		pvd = vdev_add_parent(oldvd, pvops);
 		ASSERT(pvd->vdev_ops == pvops);
 		ASSERT(oldvd->vdev_parent == pvd);
@@ -8791,6 +8980,13 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 		vdev_dirty_leaves(tvd, VDD_DTL, dtl_max_txg);
 		vdev_config_dirty(tvd);
 		zthr_wakeup(spa->spa_raidz_expand_zthr);
+	} else if (anyraid) {
+		vdev_anyraid_expand(tvd, newvd);
+		vdev_dirty(tvd, VDD_DTL, newvd, txg);
+		tvd->vdev_expanding = B_TRUE;
+		vdev_reopen(tvd);
+		spa->spa_ccw_fail_time = 0;
+		spa_async_request(spa, SPA_ASYNC_CONFIG_UPDATE);
 	} else {
 		vdev_dtl_dirty(newvd, DTL_MISSING, TXG_INITIAL,
 		    dtl_max_txg - TXG_INITIAL);
@@ -9609,8 +9805,7 @@ spa_vdev_split_mirror(spa_t *spa, const char *newname, nvlist_t *config,
 	/* release the spa config lock, retaining the namespace lock */
 	spa_vdev_config_exit(spa, NULL, txg, 0, FTAG);
 
-	if (zio_injection_enabled)
-		zio_handle_panic_injection(spa, FTAG, 1);
+	zio_handle_panic_injection(spa, FTAG, 1);
 
 	spa_activate(newspa, spa_mode_global);
 	spa_async_suspend(newspa);
@@ -9691,8 +9886,7 @@ spa_vdev_split_mirror(spa_t *spa, const char *newname, nvlist_t *config,
 	vdev_config_dirty(newspa->spa_root_vdev);
 	(void) spa_vdev_config_exit(newspa, NULL, txg, 0, FTAG);
 
-	if (zio_injection_enabled)
-		zio_handle_panic_injection(spa, FTAG, 2);
+	zio_handle_panic_injection(spa, FTAG, 2);
 
 	spa_async_resume(newspa);
 
@@ -9766,8 +9960,7 @@ spa_vdev_split_mirror(spa_t *spa, const char *newname, nvlist_t *config,
 	}
 	spa_config_exit(spa, SCL_STATE_ALL, spa);
 
-	if (zio_injection_enabled)
-		zio_handle_panic_injection(spa, FTAG, 3);
+	zio_handle_panic_injection(spa, FTAG, 3);
 
 	/* split is complete; log a history record */
 	spa_history_log_internal(newspa, "split", NULL,
@@ -9957,7 +10150,7 @@ spa_vdev_set_common(spa_t *spa, uint64_t guid, const char *value,
 	spa_vdev_state_enter(spa, SCL_ALL);
 
 	if ((vd = spa_lookup_by_guid(spa, guid, B_TRUE)) == NULL)
-		return (spa_vdev_state_exit(spa, NULL, ENOENT));
+		return (spa_vdev_state_exit(spa, NULL, ENODEV));
 
 	if (!vd->vdev_ops->vdev_op_leaf)
 		return (spa_vdev_state_exit(spa, NULL, ENOTSUP));
@@ -11259,6 +11452,13 @@ spa_sync_rewrite_vdev_config(spa_t *spa, dmu_tx_t *tx)
 {
 	vdev_t *rvd = spa->spa_root_vdev;
 	uint64_t txg = tx->tx_txg;
+	vdev_config_sync_status_t status;
+	if (dmu_tx_get_txg(tx) == spa->spa_checkpoint_txg + 1)
+		status = VDEV_CONFIG_CREATING_CHECKPOINT;
+	else if (spa->spa_checkpoint_txg == 0)
+		status = VDEV_CONFIG_NO_CHECKPOINT;
+	else
+		status = VDEV_CONFIG_KEEP_CHECKPOINT;
 
 	for (;;) {
 		int error = 0;
@@ -11274,10 +11474,11 @@ spa_sync_rewrite_vdev_config(spa_t *spa, dmu_tx_t *tx)
 			int svdcount = spa_select_uberblock_vdevs(spa, svd,
 			    txg);
 
-			error = vdev_config_sync(spa, svd, svdcount, txg);
+			error = vdev_config_sync(spa, svd, svdcount, txg,
+			    status);
 		} else {
 			error = vdev_config_sync(spa, rvd->vdev_child,
-			    rvd->vdev_children, txg);
+			    rvd->vdev_children, txg, status);
 		}
 
 		if (error == 0)
@@ -11481,8 +11682,25 @@ spa_sync(spa_t *spa, uint64_t txg)
 	 * the end of spa_sync() so that consumers of spa_last_synced_txg()
 	 * will be guaranteed that all the processing associated with
 	 * that txg has been completed.
+	 *
+	 * vdev_raidz_io_start() maps i/o to an expanding RAID-Z vdev with
+	 * the reflow progress in spa_ubsync, and once that progress
+	 * advances, the old location of the range it passes can be
+	 * overwritten.  Take the range lock over that range, as
+	 * raidz_reflow_sync() did for spa_uberblock, so that no i/o that
+	 * uses the old location is still in flight.
 	 */
+	vdev_raidz_expand_t *vre = spa->spa_raidz_expand;
+	uint64_t synced_offset = RRSS_GET_OFFSET(&spa->spa_ubsync);
+	uint64_t reflow_offset = RRSS_GET_OFFSET(&spa->spa_uberblock);
+	zfs_locked_range_t *lr = NULL;
+	if (vre != NULL && reflow_offset > synced_offset) {
+		lr = zfs_rangelock_enter(&vre->vre_rangelock, synced_offset,
+		    reflow_offset - synced_offset, RL_WRITER);
+	}
 	spa->spa_ubsync = spa->spa_uberblock;
+	if (lr != NULL)
+		zfs_rangelock_exit(lr);
 	spa_config_exit(spa, SCL_CONFIG, FTAG);
 
 	/*

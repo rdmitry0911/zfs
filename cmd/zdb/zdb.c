@@ -28,6 +28,7 @@
  * Copyright (c) 2023, Rob Norris <robn@despairlabs.com>
  * Copyright (c) 2026, TrueNAS.
  * Copyright 2026 Edgecast Cloud LLC.
+ * Copyright 2026 Oxide Computer Company
  */
 
 #include <stdio.h>
@@ -49,6 +50,7 @@
 #include <sys/sa_impl.h>
 #include <sys/vdev.h>
 #include <sys/vdev_impl.h>
+#include <sys/vdev_anyraid.h>
 #include <sys/metaslab_impl.h>
 #include <sys/dmu_objset.h>
 #include <sys/dsl_dir.h>
@@ -105,6 +107,7 @@ enum {
 	ARG_ALLOCATED = 256,
 	ARG_BLOCK_BIN_MODE,
 	ARG_BLOCK_CLASSES,
+	ARG_ANYRAID_MAP,
 };
 
 static const char cmdname[] = "zdb";
@@ -724,9 +727,11 @@ usage(void)
 	    "\t\t[<poolname>[/<dataset | objset id>] [<object | range> ...]]\n"
 	    "\t%s -E [-A] word0:word1:...:word15\n"
 	    "\t%s -S [-AP] [-e [-V] [-p <path> ...]] [-U <cache>] "
-	    "<poolname>\n\n",
+	    "<poolname>\n"
+	    "\t%s --anyraid-map <poolname> [<vdev> ...]\n\n",
 	    cmdname, cmdname, cmdname, cmdname, cmdname, cmdname, cmdname,
-	    cmdname, cmdname, cmdname, cmdname, cmdname, cmdname, cmdname);
+	    cmdname, cmdname, cmdname, cmdname, cmdname, cmdname, cmdname,
+	    cmdname);
 
 	(void) fprintf(stderr, "    Dataset name must include at least one "
 	    "separator character '/' or '@'\n");
@@ -1949,6 +1954,33 @@ print_vdev_metaslab_header(vdev_t *vd)
 		    (u_longlong_t)ms_flush_data_obj);
 	}
 
+	if (vd->vdev_top_zap != 0) {
+		uint64_t pe_int_size = 0, pe_num_ints = 0;
+		int pe_err = zap_length(spa_meta_objset(vd->vdev_spa),
+		    vd->vdev_top_zap, VDEV_TOP_ZAP_RAIDZ_PARITY_EPOCHS,
+		    &pe_int_size, &pe_num_ints);
+		if (pe_err == 0 && pe_int_size == sizeof (uint64_t) &&
+		    pe_num_ints > 0 && (pe_num_ints % 3) == 0) {
+			uint64_t *pe = kmem_alloc(
+			    pe_num_ints * sizeof (uint64_t), KM_SLEEP);
+			if (zap_lookup(spa_meta_objset(vd->vdev_spa),
+			    vd->vdev_top_zap, VDEV_TOP_ZAP_RAIDZ_PARITY_EPOCHS,
+			    sizeof (uint64_t), pe_num_ints, pe) == 0) {
+				(void) printf("   raidz_parity_epochs %llu:",
+				    (u_longlong_t)(pe_num_ints / 3));
+				for (uint64_t pe_i = 0; pe_i < pe_num_ints;
+				    pe_i += 3) {
+					(void) printf(" [txg>=%llu w=%llu "
+					    "p=%llu]",
+					    (u_longlong_t)pe[pe_i],
+					    (u_longlong_t)pe[pe_i + 1],
+					    (u_longlong_t)pe[pe_i + 2]);
+				}
+			}
+			kmem_free(pe, pe_num_ints * sizeof (uint64_t));
+		}
+	}
+
 	(void) printf("\n\t%-10s%5llu   %-19s   %-15s   %-12s\n",
 	    "metaslabs", (u_longlong_t)vd->vdev_ms_count,
 	    "offset", "spacemap", "free");
@@ -2552,8 +2584,7 @@ dump_history(spa_t *spa)
 		if ((error = spa_history_get(spa, &off, &len, buf)) != 0) {
 			(void) fprintf(stderr, "Unable to read history: "
 			    "error %d\n", error);
-			free(buf);
-			return;
+			goto out;
 		}
 
 		if (zpool_history_unpack(buf, len, &resid, &events, &num) != 0)
@@ -2646,6 +2677,10 @@ next:
 			dump_nvlist(events[i], 2);
 		}
 	}
+out:
+	for (unsigned i = 0; i < num; i++)
+		nvlist_free(events[i]);
+	free(events);
 	free(buf);
 }
 
@@ -2814,37 +2849,29 @@ inverse_text(boolean_t on)
 }
 
 static void
-print_file_layout_line(int line, int first_disk, int last_disk, int ashift,
-    raidz_row_t *rr)
+print_file_layout_line(int line, int width, int ashift, raidz_row_t *rr)
 {
-	if (first_disk != 0) {
-		/* Account for empty columns */
-		for (int c = 0; c < first_disk; c++) {
-			(void) printf("%s%s", (c == 0) ? " │ " : "  ",
-			    line == 0 ? "` ` ` ` ` " : " ` ` ` ` `");
-		}
-	}
-
-	/*
-	 * Check if we need to account for out of order disks in raidz1.
-	 * Here flip means the disks in first two column were exchanged.
-	 */
-	boolean_t flip = rr->rr_firstdatacol == 1 &&
-	    (rr->rr_offset & (1ULL << 20));
-
-	for (int c = 0; c < rr->rr_cols; c++) {
-		raidz_col_t *rc = &rr->rr_col[c];
+	for (int disk = 0; disk < width; disk++) {
+		raidz_col_t *rc = NULL;
 		char colname[8];
-		boolean_t pcol = flip ? (c == 1) : (c < rr->rr_firstdatacol);
+		int col;
 
-		if (rc->rc_devidx > last_disk)
+		for (col = 0; col < rr->rr_cols; col++) {
+			if (rr->rr_col[col].rc_devidx == disk) {
+				rc = &rr->rr_col[col];
+				break;
+			}
+		}
+		(void) printf("%s", disk == 0 ? " │ " : "  ");
+		if (rc == NULL || rc->rc_size == 0) {
+			(void) printf("%s", line == 0 ?
+			    "` ` ` ` ` " : " ` ` ` ` `");
 			continue;
+		}
 
+		boolean_t pcol = col < rr->rr_firstdatacol;
 		(void) snprintf(colname, sizeof (colname), "%c%d",
-		    pcol ? 'P' : 'D', (flip && c < 2) ? 0 :
-		    pcol ? c : c - rr->rr_firstdatacol);
-
-		(void) printf("%s", (rc->rc_devidx == 0) ? " │ " : "  ");
+		    pcol ? 'P' : 'D', pcol ? col : col - rr->rr_firstdatacol);
 		if (pcol)
 			inverse_text(B_TRUE);
 		if (line == 0) {
@@ -2857,14 +2884,6 @@ print_file_layout_line(int line, int first_disk, int last_disk, int ashift,
 		}
 		if (pcol)
 			inverse_text(B_FALSE);
-		if (rc->rc_devidx == last_disk) {
-			/* empty columns */
-			for (int c = last_disk + 1; c < rr->rr_cols; c++) {
-				(void) printf("  %s",
-				    line == 0 ? "` ` ` ` ` " : " ` ` ` ` `");
-			}
-			break;
-		}
 	}
 	(void) printf(" │\n");
 }
@@ -2920,57 +2939,52 @@ static void
 print_file_layout_raidz(vdev_t *vd, blkptr_t *bp, uint64_t file_offset,
     boolean_t last)
 {
-	/*
-	 * RAIDZ file data layout
-	 *
-	 * Use vdev_raidz_map_alloc() to get the actual layout
-	 */
 	const dva_t *dva = bp->blk_dva;
-	zio_t zio = {0};
+	zio_t zio = { 0 };
+	uint64_t width;
+	uint64_t nparity;
+	raidz_map_t *rm;
+
 	zio.io_size = P2ROUNDUP_TYPED(BP_GET_PSIZE(bp),
 	    1ULL << vd->vdev_ashift, uint64_t);
 	zio.io_offset = DVA_GET_OFFSET(&dva[0]);
 	zio.io_type = ZIO_TYPE_READ;
 	zio.io_abd = abd_alloc_for_io(zio.io_size, B_FALSE);
 
-	vdev_raidz_t *vdrz = vd->vdev_tsd;
-	raidz_map_t *rm = vdev_raidz_map_alloc(&zio, vd->vdev_ashift,
-	    vd->vdev_children, vdrz->vd_nparity);
-	raidz_row_t *rr = rm->rm_row[0];
+	/* Use the same logical rows and physical columns as the I/O path. */
+	vdev_raidz_layout_for_birth(vd, BP_GET_PHYSICAL_BIRTH(bp), &width,
+	    &nparity);
+	if (width != vd->vdev_children) {
+		vdev_raidz_t *vdrz = vd->vdev_tsd;
+		uint64_t synced = UINT64_MAX;
+		boolean_t scratch = B_FALSE;
+
+		if (vdrz->vn_vre.vre_state == DSS_SCANNING) {
+			synced = RRSS_GET_OFFSET(&vd->vdev_spa->spa_ubsync);
+			scratch = RRSS_GET_STATE(&vd->vdev_spa->spa_ubsync) ==
+			    RRSS_SCRATCH_VALID;
+		}
+		rm = vdev_raidz_map_alloc_expanded(&zio, vd->vdev_ashift,
+		    vd->vdev_children, width, nparity, synced, synced, scratch);
+	} else {
+		rm = vdev_raidz_map_alloc(&zio, vd->vdev_ashift,
+		    width, nparity);
+	}
 
 	if (!dump_opt['H']) {
-		int last_disk = vd->vdev_children - 1;
-		/*
-		 * Account for out of order disks in raidz1.
-		 * For now just reverse them back and adjust for it later.
-		 */
-		if (rr->rr_firstdatacol == 1 &&
-		    (zio.io_offset & (1ULL << 20))) {
-			uint64_t devidx = rr->rr_col[0].rc_devidx;
-			rr->rr_col[0].rc_devidx = rr->rr_col[1].rc_devidx;
-			rr->rr_col[1].rc_devidx = devidx;
-		}
-		int first_disk = rr->rr_col[0].rc_devidx;
+		for (int row = 0; row < rm->rm_nrows; row++) {
+			raidz_row_t *rr = rm->rm_row[row];
 
-		(void) printf("%12llx", (u_longlong_t)file_offset);
-		print_file_layout_line(0, first_disk, last_disk,
-		    vd->vdev_ashift, rr);
-		(void) printf("%*c", 12, ' ');
-		print_file_layout_line(1, first_disk, last_disk,
-		    vd->vdev_ashift, rr);
-		/* Check for split row */
-		if (first_disk != 0) {
-			(void) printf("%*c", 12, ' ');
-			print_file_layout_line(0, 0, first_disk - 1,
+			(void) printf("%12llx", (u_longlong_t)file_offset);
+			print_file_layout_line(0, vd->vdev_children,
 			    vd->vdev_ashift, rr);
 			(void) printf("%*c", 12, ' ');
-			print_file_layout_line(1, 0, first_disk - 1,
+			print_file_layout_line(1, vd->vdev_children,
 			    vd->vdev_ashift, rr);
 		}
-		/* seperate rows with a line */
 		(void) printf("%*c", 12, ' ');
 		for (int c = 0; c < vd->vdev_children; c++) {
-			(void) printf("%s%10s", (c == 0) ?
+			(void) printf("%s%10s", c == 0 ?
 			    (last ? " └─" : " ├─") : "──",
 			    "──────────");
 		}
@@ -2983,47 +2997,64 @@ print_file_layout_raidz(vdev_t *vd, blkptr_t *bp, uint64_t file_offset,
 			    (u_longlong_t)((file_offset - next_offset) / 512));
 		}
 		next_offset = file_offset + BP_GET_LSIZE(bp);
-		uint64_t tmp_offset = file_offset;
+		uint64_t rem = (zio.io_size >> vd->vdev_ashift) %
+		    (width - nparity);
+		for (int row = 0; row < rm->rm_nrows; row++) {
+			raidz_row_t *rr = rm->rm_row[row];
+			uint64_t tmp_offset = file_offset +
+			    ((uint64_t)row << vd->vdev_ashift);
 
+			for (int c = 0; c < rr->rr_cols; c++) {
+				boolean_t pcol = c < rr->rr_firstdatacol;
+				raidz_col_t *rc = &rr->rr_col[c];
+				char *path = vd->vdev_child[rc->rc_devidx]->
+				    vdev_path;
 
-		for (int c = 0; c < rr->rr_cols; c++) {
-			boolean_t pcol = c < rr->rr_firstdatacol;
-			raidz_col_t *rc = &rr->rr_col[c];
-			char *path = vd->vdev_child[rc->rc_devidx]->vdev_path;
+				if (rc->rc_size == 0)
+					continue;
+				if (!pcol && rm->rm_nrows > 1) {
+					uint64_t dc = c - rr->rr_firstdatacol;
+					uint64_t full = rem == 0 ? dc :
+					    MIN(dc, rem);
+					uint64_t sector = full * rm->rm_nrows;
 
-			if (rc->rc_size == 0)
-				continue;
-			(void) printf("%s\t\t%llu\t%d",
-			    zfs_basename(path),
-			    (u_longlong_t)(rc->rc_offset +
-			    VDEV_LABEL_START_SIZE)/512,
-			    (int)rc->rc_size/512);
-			if (dump_opt['v']) {
-				char label = pcol ? 'P' : 'D';
-				int num;
+					sector += (dc - full) *
+					    (rm->rm_nrows - 1);
+					sector += row;
 
-				if (c < 2) {
-					num = 0;
-				} else {
-					num = pcol ? c :
-					    (c - rr->rr_firstdatacol);
+					tmp_offset = file_offset +
+					    (sector << vd->vdev_ashift);
 				}
-				printf("\t%c%d", label, num);
-				if (dump_opt['v'] > 1) {
-					unsigned long long off;
-					if (pcol)
-						off = file_offset;
-					else
-						off = tmp_offset;
-					off = off / 512ULL;
-					printf("\t%llu", off);
+				(void) printf("%s\t\t%llu\t%d",
+				    zfs_basename(path),
+				    (u_longlong_t)(rc->rc_offset +
+				    VDEV_LABEL_START_SIZE) / 512,
+				    (int)rc->rc_size / 512);
+				if (dump_opt['v']) {
+					int num = pcol ? c :
+					    c - rr->rr_firstdatacol;
+
+					(void) printf("\t%c%d",
+					    pcol ? 'P' : 'D', num);
+					if (dump_opt['v'] > 1) {
+						uint64_t off = file_offset;
+
+						if (!pcol)
+							off = tmp_offset;
+
+						(void) printf("\t%llu",
+						    (u_longlong_t)(off / 512));
+					}
 				}
+				if (!pcol) {
+					tmp_offset += rc->rc_size;
+				}
+				(void) printf("\n");
 			}
-			if (!pcol)
-				tmp_offset += rc->rc_size;
-			printf("\n");
 		}
 	}
+	vdev_raidz_map_free(rm);
+	abd_free(zio.io_abd);
 }
 
 static void
@@ -3164,6 +3195,9 @@ dump_indirect_layout(dnode_t *dn)
 		(void) printf("%12s: %s%d\n", "vdev_type",
 		    spa->spa_root_vdev->vdev_child[0]->vdev_ops->vdev_op_type,
 		    (int)vdev_get_nparity(spa->spa_root_vdev->vdev_child[0]));
+		(void) printf("%12s: %llu\n", "min_parity",
+		    (u_longlong_t)vdev_get_min_nparity(
+		    spa->spa_root_vdev->vdev_child[0]));
 		(void) printf("%12s: %d\n", "sector size", 1 << ashift);
 		(void) printf("%12s: %d\n\n", "child disks", children);
 
@@ -3773,6 +3807,9 @@ zdb_derive_key(dsl_dir_t *dd, uint8_t *key_out)
 		    dd->dd_crypto_obj, zfs_prop_to_name(ZFS_PROP_PBKDF2_ITERS),
 		    sizeof (uint64_t), 1, &iters));
 
+		/* libzfs derives the key from the salt in little-endian */
+		salt = LE_64(salt);
+
 		if (PKCS5_PBKDF2_HMAC_SHA1(key_material, strlen(key_material),
 		    ((uint8_t *)&salt), sizeof (uint64_t), iters,
 		    WRAPPING_KEY_LEN, key_out) != 1)
@@ -4093,6 +4130,29 @@ dump_uidgid(objset_t *os, uint64_t uid, uint64_t gid)
 	print_idstr(gid, "gid");
 }
 
+/*
+ * Print an xattr value.  If it contains non-printable bytes, or -P was
+ * specified, print every byte in octal (\ooo).  Otherwise, print as a
+ * string.
+ */
+void
+dump_xattr_value(const uint8_t *value, uint64_t len)
+{
+	boolean_t can_print = !dump_opt['P'];
+
+	for (uint64_t i = 0; can_print && i < len; i++) {
+		if (!isprint(value[i]))
+			can_print = B_FALSE;
+	}
+
+	for (uint64_t i = 0; i < len; i++) {
+		if (can_print)
+			(void) putchar(value[i]);
+		else
+			(void) printf("\\%3.3o", value[i]);
+	}
+}
+
 static void
 dump_znode_sa_xattr(sa_handle_t *hdl)
 {
@@ -4130,26 +4190,12 @@ dump_znode_sa_xattr(sa_handle_t *hdl)
 	(void) printf("\tSA xattrs: %d bytes, %d entries\n\n",
 	    sa_xattr_size, sa_xattr_entries);
 	while ((elem = nvlist_next_nvpair(sa_xattr, elem)) != NULL) {
-		boolean_t can_print = !dump_opt['P'];
 		uchar_t *value;
-		uint_t cnt, idx;
+		uint_t cnt;
 
 		(void) printf("\t\t%s = ", nvpair_name(elem));
 		nvpair_value_byte_array(elem, &value, &cnt);
-
-		for (idx = 0; idx < cnt; ++idx) {
-			if (!isprint(value[idx])) {
-				can_print = B_FALSE;
-				break;
-			}
-		}
-
-		for (idx = 0; idx < cnt; ++idx) {
-			if (can_print)
-				(void) putchar(value[idx]);
-			else
-				(void) printf("\\%3.3o", value[idx]);
-		}
+		dump_xattr_value(value, cnt);
 		(void) putchar('\n');
 	}
 
@@ -6495,8 +6541,7 @@ dump_size_histograms(zdb_cb_t *zcb)
 }
 
 static void
-zdb_count_block(zdb_cb_t *zcb, zilog_t *zilog, const blkptr_t *bp,
-    dmu_object_type_t type)
+zdb_count_block(zdb_cb_t *zcb, const blkptr_t *bp, dmu_object_type_t type)
 {
 	int i;
 	boolean_t claimed = B_FALSE;
@@ -6504,9 +6549,6 @@ zdb_count_block(zdb_cb_t *zcb, zilog_t *zilog, const blkptr_t *bp,
 	boolean_t brt_block = B_FALSE;
 
 	ASSERT(type < ZDB_OT_TOTAL);
-
-	if (zilog && zil_bp_tree_add(zilog, bp) != 0)
-		return;
 
 	spa_config_enter(zcb->zcb_spa, SCL_CONFIG, FTAG, RW_READER);
 
@@ -6912,6 +6954,7 @@ static int
 zdb_blkptr_cb(spa_t *spa, zilog_t *zilog, const blkptr_t *bp,
     const zbookmark_phys_t *zb, const dnode_phys_t *dnp, void *arg)
 {
+	(void) zilog;
 	zdb_cb_t *zcb = arg;
 	dmu_object_type_t type;
 	boolean_t is_metadata;
@@ -6936,8 +6979,7 @@ zdb_blkptr_cb(spa_t *spa, zilog_t *zilog, const blkptr_t *bp,
 
 	type = BP_GET_TYPE(bp);
 
-	zdb_count_block(zcb, zilog, bp,
-	    (type & DMU_OT_NEWTYPE) ? ZDB_OT_OTHER : type);
+	zdb_count_block(zcb, bp, (type & DMU_OT_NEWTYPE) ? ZDB_OT_OTHER : type);
 
 	is_metadata = (BP_GET_LEVEL(bp) != 0 || DMU_OT_IS_METADATA(type));
 
@@ -7735,6 +7777,9 @@ zdb_leak_fini(spa_t *spa, zdb_cb_t *zcb)
 				zfs_range_tree_vacate(msp->ms_allocatable,
 				    NULL, NULL);
 			} else {
+				if (!zfs_range_tree_is_empty(
+				    msp->ms_allocatable))
+					leaks = B_TRUE;
 				zfs_range_tree_vacate(msp->ms_allocatable,
 				    zdb_leak, vd);
 			}
@@ -7763,7 +7808,7 @@ count_block_cb(void *arg, const blkptr_t *bp, dmu_tx_t *tx)
 		(void) printf("[%s] %s\n",
 		    "deferred free", blkbuf);
 	}
-	zdb_count_block(zcb, NULL, bp, ZDB_OT_DEFERRED);
+	zdb_count_block(zcb, bp, ZDB_OT_DEFERRED);
 	return (0);
 }
 
@@ -7857,7 +7902,7 @@ zdb_count_ddt_log_frees(spa_t *spa, zdb_cb_t *zcb)
 					    v, &blk);
 					/* As ddt_phys_free() does at flush. */
 					BP_SET_DEDUP(&blk, 0);
-					zdb_count_block(zcb, NULL, &blk,
+					zdb_count_block(zcb, &blk,
 					    ZDB_OT_DDT_PENDING);
 				}
 			}
@@ -8078,6 +8123,7 @@ dump_block_stats(spa_t *spa)
 		    (u_longlong_t)total_alloc,
 		    (dump_opt['L']) ? "unreachable" : "leaked",
 		    (longlong_t)(total_alloc - total_found));
+		leaks = B_TRUE;
 	}
 
 	if (tzb->zb_count == 0) {
@@ -8191,8 +8237,8 @@ dump_block_stats(spa_t *spa)
 		}
 
 		char mem[32];
-		zdb_nicenum(vdev_indirect_mapping_num_entries(vim),
-		    mem, vdev_indirect_mapping_size(vim));
+		zdb_nicebytes(vdev_indirect_mapping_size(vim),
+		    mem, sizeof (mem));
 
 		(void) printf("\tindirect vdev id %llu has %llu segments "
 		    "(%s in memory)\n",
@@ -8403,7 +8449,7 @@ zdb_ddt_add_cb(spa_t *spa, zilog_t *zilog, const blkptr_t *bp,
 	return (0);
 }
 
-static void
+static int
 dump_simulated_ddt(spa_t *spa)
 {
 	avl_tree_t t;
@@ -8411,13 +8457,14 @@ dump_simulated_ddt(spa_t *spa)
 	zdb_ddt_entry_t *zdde;
 	ddt_histogram_t ddh_total = {{{0}}};
 	ddt_stat_t dds_total = {0};
+	int err;
 
 	avl_create(&t, ddt_key_compare,
 	    sizeof (zdb_ddt_entry_t), offsetof(zdb_ddt_entry_t, zdde_node));
 
 	spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
 
-	(void) traverse_pool(spa, 0, TRAVERSE_PRE | TRAVERSE_PREFETCH_METADATA |
+	err = traverse_pool(spa, 0, TRAVERSE_PRE | TRAVERSE_PREFETCH_METADATA |
 	    TRAVERSE_NO_DECRYPT, zdb_ddt_add_cb, &t);
 
 	spa_config_exit(spa, SCL_CONFIG, FTAG);
@@ -8450,6 +8497,18 @@ dump_simulated_ddt(spa_t *spa)
 	zpool_dump_ddt(&dds_total, &ddh_total, dump_opt['P'] > 0);
 
 	dump_dedup_ratio(&dds_total);
+
+	/*
+	 * The traversal stops at the first block it can't read, so the
+	 * histogram only covers the blocks visited before it.
+	 */
+	if (err != 0) {
+		(void) fprintf(stderr, "zdb: traversing the pool failed: %s; "
+		    "the simulated DDT histogram is incomplete\n",
+		    err == ECKSUM ? "checksum mismatch" : strerror(err));
+	}
+
+	return (err);
 }
 
 static int
@@ -9365,7 +9424,9 @@ dump_zpool(spa_t *spa)
 	}
 
 	if (dump_opt['S']) {
-		dump_simulated_ddt(spa);
+		rc = dump_simulated_ddt(spa);
+		if (rc != 0)
+			zdb_exit(rc);
 		return;
 	}
 
@@ -9509,6 +9570,7 @@ dump_zpool(spa_t *spa)
 #define	ZDB_FLAG_RAW		0x0020
 #define	ZDB_FLAG_PRINT_BLKPTR	0x0040
 #define	ZDB_FLAG_VERBOSE	0x0080
+#define	ZDB_FLAG_BIRTH		0x0100
 
 static int flagbits[256];
 static char flagbitstr[16];
@@ -9815,6 +9877,7 @@ zdb_decompress_block(abd_t *pabd, void *buf, void *lbuf, uint64_t lsize,
  *		 g: Display data as a gang block header
  *		 i: Display as an indirect block
  *		 r: Dump raw data to stdout
+ *		 t: Read the block as born in the txg that follows, in decimal
  *		 v: Verbose
  *
  */
@@ -9825,6 +9888,7 @@ zdb_read_block(char *thing, spa_t *spa)
 	dva_t *dva = bp->blk_dva;
 	int flags = 0;
 	uint64_t offset = 0, psize = 0, lsize = 0, blkptr_offset = 0;
+	uint64_t birth = TXG_INITIAL;
 	zio_t *zio;
 	vdev_t *vd;
 	abd_t *pabd;
@@ -9872,7 +9936,20 @@ zdb_read_block(char *thing, spa_t *spa)
 			flags |= bit;
 
 			p = &flagstr[i + 1];
-			if (*p != ':' && *p != '\0') {
+			if (bit == ZDB_FLAG_BIRTH) {
+				char *end = p;
+
+				/* strtoull() alone takes a sign and spaces. */
+				errno = 0;
+				if (isdigit((uchar_t)*p))
+					birth = strtoull(p, &end, 10);
+				if (end == p || errno != 0 || birth == 0) {
+					(void) printf("Invalid birth txg in "
+					    "block specifier: %s\n", thing);
+					goto done;
+				}
+				i += end - p;
+			} else if (*p != ':' && *p != '\0') {
 				int j = 0, nextbit = flagbits[(uchar_t)*p];
 				char *end, offstr[8] = { 0 };
 				if ((bit == ZDB_FLAG_PRINT_BLKPTR) &&
@@ -9929,9 +10006,18 @@ zdb_read_block(char *thing, spa_t *spa)
 	DVA_SET_VDEV(&dva[0], vd->vdev_id);
 	DVA_SET_OFFSET(&dva[0], offset);
 	DVA_SET_GANG(&dva[0], 0);
-	DVA_SET_ASIZE(&dva[0], vdev_psize_to_asize(vd, psize));
+	/*
+	 * The birth txg selects the layout of a raidz vdev that has been
+	 * expanded or has parity epochs; without one, the first is used.
+	 */
+	if (flags & ZDB_FLAG_BIRTH) {
+		DVA_SET_ASIZE(&dva[0],
+		    vdev_psize_to_asize_txg(vd, psize, birth));
+	} else {
+		DVA_SET_ASIZE(&dva[0], vdev_psize_to_asize(vd, psize));
+	}
 
-	BP_SET_BIRTH(bp, TXG_INITIAL, TXG_INITIAL);
+	BP_SET_BIRTH(bp, birth, birth);
 
 	BP_SET_LSIZE(bp, lsize);
 	BP_SET_PSIZE(bp, psize);
@@ -10157,10 +10243,479 @@ dummy_get_file_info(dmu_object_type_t bonustype, const void *data,
 	abort();
 }
 
+static int
+numlen(uint64_t v)
+{
+	char buf[32];
+	snprintf(buf, sizeof (buf), "%llu", (u_longlong_t)v);
+	return (strlen(buf));
+}
+
+static void
+print_separator_line(int cols, int colwidth, boolean_t *print, boolean_t *final)
+{
+	char buf[64];
+	ASSERT3U(colwidth * strlen("─"), <, sizeof (buf) - 2);
+	int len = 0, off = 0;
+	// Create a buffer with the cell separator to make later code simpler.
+	while (len < colwidth) {
+		len++;
+		int n = snprintf(buf + off, sizeof (buf) - off, "─");
+		ASSERT(n > 0 && n < sizeof (buf) - off);
+		off += n;
+	}
+
+	for (int i = 0; i < cols; i++) {
+		/*
+		 * Skip cells that we don't need to print. If the previous cell]
+		 * also wasn't printed, add an extra space for the separator
+		 * column.
+		 */
+		if (!print[i]) {
+			int extra_width = 0;
+			if (i == 0 || !print[i - 1])
+				extra_width++;
+			(void) printf("%*s", colwidth + extra_width, "");
+			continue;
+		}
+
+		// Calculate the right shape for the corner of the cells.
+		const char *left_c, *right_c;
+		if (i == 0 || !print[i - 1]) {
+			left_c = (final[i] && (i == 0 || final[i - 1])) ?
+			    "└" : "├";
+		} else {
+			left_c = "";
+		}
+		if (i == cols - 1 || !print[i + 1]) {
+			right_c =
+			    (final[i] && (i == cols - 1 || final[i + 1])) ?
+			    "┘" : "┤";
+		} else {
+			right_c =
+			    (final[i] && (i == cols - 1 || final[i + 1])) ?
+			    "┴" : "┼";
+		}
+		(void) printf("%s%s%s", left_c, buf, right_c);
+	}
+	(void) printf("\n");
+}
+
+static void
+zdb_print_anyraid_tile_layout(vdev_t *vd)
+{
+	ASSERT3P(vd->vdev_ops, ==, &vdev_anyraid_ops);
+	vdev_anyraid_t *var = vd->vdev_tsd;
+	int cols = vd->vdev_children;
+	int textwidth = MAX(8, numlen(avl_numnodes(&var->vd_tile_map)) +
+	    var->vd_nparity > 0 ? numlen(var->vd_nparity + 1) + 1 : 0);
+	int colwidth = textwidth + 2;
+
+	// Create and populate table with all the values we need to print.
+	char ***table = malloc(sizeof (*table) * cols);
+	for (int i = 0; i < cols; i++) {
+		table[i] = calloc(var->vd_children[i]->van_capacity,
+		    sizeof (**table));
+	}
+
+	anyraid_tile_t *cur = avl_first(&var->vd_tile_map);
+	while (cur) {
+		int p = 0;
+		for (anyraid_tile_node_t *node = list_head(&cur->at_list);
+		    node; node = list_next(&cur->at_list, node)) {
+			ASSERT3U(p, <=, var->vd_nparity + 1);
+			char **next =
+			    &(table[node->atn_disk][node->atn_offset]);
+			*next = malloc(textwidth + 1);
+			int len = snprintf(*next, textwidth, "%d",
+			    cur->at_tile_id);
+			if (var->vd_nparity > 0) {
+				(void) snprintf((*next) + len, textwidth - len,
+				    "-%d", p);
+			}
+			p++;
+		}
+		ASSERT3U(p, ==, var->vd_nparity + 1);
+		cur = AVL_NEXT(&var->vd_tile_map, cur);
+	}
+
+	// These are needed to generate the separator lines
+	boolean_t *printed = malloc(sizeof (*printed) * cols);
+	boolean_t *final = malloc(sizeof (*final) * cols);
+	// Print the header row
+	for (int i = 0; i < cols; i++) {
+		if (i == 0)
+			(void) printf("│");
+		(void) printf(" %*d ", textwidth, i);
+		(void) printf("│");
+		printed[i] = B_TRUE;
+		final[i] = B_FALSE;
+	}
+	(void) printf("\n");
+	print_separator_line(cols, colwidth, printed, final);
+
+	// Print out the actual tile map, one row at a time.
+	for (int i = 0; ; i++) {
+		int last_printed = INT_MAX;
+		for (int v = 0; v < cols; v++) {
+			if (final[v]) {
+				ASSERT3U(i, >=,
+				    var->vd_children[v]->van_capacity);
+				int extra_width = 0;
+				if (v == 0 || !printed[v - 1])
+					extra_width++;
+				(void) printf("%*s",
+				    colwidth + extra_width, "");
+				printed[v] = B_FALSE;
+				continue;
+			}
+			if (i + 1 == var->vd_children[v]->van_capacity)
+				final[v] = B_TRUE;
+			if (v - 1 != last_printed)
+				(void) printf("│");
+			char *value = table[v][i];
+			(void) printf(" %*s │", textwidth, value ? value :
+			    "");
+			last_printed = v;
+		}
+
+		if (last_printed == INT_MAX)
+			break;
+		(void) printf("\n");
+		print_separator_line(cols, colwidth, printed, final);
+	}
+	(void) printf("\n");
+	for (int i = 0; i < cols; i++) {
+		for (int j = 0; j < var->vd_children[i]->van_capacity; j++)
+			if (table[i][j])
+				free(table[i][j]);
+		free(table[i]);
+	}
+	free(table);
+	free(printed);
+	free(final);
+}
+
+static void
+free_header(anyraid_header_t *header, uint64_t header_size)
+{
+	fnvlist_free(header->ah_nvl);
+	abd_return_buf(header->ah_abd, header->ah_buf, header_size);
+	abd_free(header->ah_abd);
+}
+
+/*
+ * Print one of the anyraid maps from the given vdev child. This prints the
+ * mapping entries themselves, rather than the kernel's interpretation of them,
+ * which can be useful for debugging.
+ */
+static void
+print_anyraid_mapping(vdev_t *vd, int child, anyraid_header_t *header)
+{
+	vdev_anyraid_t *var = vd->vdev_tsd;
+	vdev_t *cvd = vd->vdev_child[child];
+	int error = 0;
+	int flags = ZIO_FLAG_CONFIG_WRITER | ZIO_FLAG_CANFAIL |
+	    ZIO_FLAG_SPECULATIVE;
+
+	int mapping = header->ah_mapping;
+	nvlist_t *hnvl = header->ah_nvl;
+	// Look up and print map metadata.
+	uint16_t version;
+	if (nvlist_lookup_uint16(hnvl, VDEV_ANYRAID_HEADER_VERSION,
+	    &version) != 0) {
+		(void) printf("No version\n");
+		return;
+	}
+
+	uint64_t tile_size;
+	if (nvlist_lookup_uint64(hnvl, VDEV_ANYRAID_HEADER_TILE_SIZE,
+	    &tile_size) != 0) {
+		(void) printf("No tile size\n");
+		return;
+	}
+
+	uint32_t map_length;
+	if (nvlist_lookup_uint32(hnvl, VDEV_ANYRAID_HEADER_LENGTH,
+	    &map_length) != 0) {
+		(void) printf("No map length\n");
+		return;
+	}
+
+	uint64_t written_txg = 0;
+	if (nvlist_lookup_uint64(hnvl, VDEV_ANYRAID_HEADER_TXG,
+	    &written_txg) != 0)
+		(void) printf("No valid TXG\n");
+
+	uint8_t disk_id = 0;
+	if (nvlist_lookup_uint8(hnvl, VDEV_ANYRAID_HEADER_DISK,
+	    &disk_id) != 0)
+		(void) printf("No valid disk ID\n");
+
+	(void) printf("version:    %6d\ttile size: %#8llx\ttxg: %llu\n",
+	    version, (u_longlong_t)tile_size, (u_longlong_t)written_txg);
+	(void) printf("map length: %6u\tdisk id: %3u\n", map_length, disk_id);
+
+	// Read in and print the actual mapping data
+	abd_t *map_abds[VDEV_ANYRAID_MAP_SIZE / SPA_MAXBLOCKSIZE] = {0};
+	int i;
+	if ((error = vdev_anyraid_read_map(cvd, mapping, header, map_length,
+	    map_abds, flags))) {
+		(void) printf("Could not read map: %s\n", strerror(error));
+		for (i = 0; i < ARRAY_SIZE(map_abds); i++)
+			abd_free(map_abds[i]);
+		return;
+	}
+
+	uint32_t map = -1, cur_tile = 0;
+	/*
+	 * For now, all entries are the size of a uint32_t. If that
+	 * ever changes, we need better logic here.
+	 */
+	uint32_t size = sizeof (uint32_t);
+	uint8_t *map_buf = NULL;
+	uint8_t par_cnt = 0;
+	for (uint32_t off = 0; off < map_length; off += size) {
+		int next_map = off / SPA_MAXBLOCKSIZE;
+		if (map != next_map) {
+			// switch maps
+			if (map != -1) {
+				abd_return_buf(map_abds[map], map_buf,
+				    abd_get_size(map_abds[map]));
+			}
+			map_buf = abd_borrow_buf(map_abds[next_map],
+			    abd_get_size(map_abds[next_map]));
+			map = next_map;
+		}
+		uint32_t mo = off % SPA_MAXBLOCKSIZE;
+		anyraid_map_entry_t *entry =
+		    (anyraid_map_entry_t *)(map_buf + mo);
+		uint8_t type = ame_get_type(entry);
+		uint8_t *buf;
+		boolean_t allocated = B_FALSE;
+		if (size > SPA_MAXBLOCKSIZE - mo) {
+			buf = kmem_alloc(size, KM_SLEEP);
+			uint8_t rem = SPA_MAXBLOCKSIZE - mo;
+			allocated = B_TRUE;
+			memcpy(buf, map_buf + mo, rem);
+			// switch maps
+			if (map != -1) {
+				abd_return_buf(map_abds[map], map_buf,
+				    abd_get_size(map_abds[map]));
+			}
+			map_buf = abd_borrow_buf(map_abds[next_map],
+			    abd_get_size(map_abds[next_map]));
+			map = next_map;
+			memcpy(buf + rem, map_buf, size - rem);
+		} else {
+			buf = map_buf + mo;
+		}
+		entry = (anyraid_map_entry_t *)buf;
+		switch (type) {
+			case AMET_SKIP: {
+				anyraid_map_skip_entry_t *amse =
+				    &entry->ame_u.ame_amse;
+				ASSERT0(par_cnt);
+				cur_tile += amse_get_skip_count(amse);
+				(void) printf("skip %u\n",
+				    amse_get_skip_count(amse));
+				break;
+			}
+			case AMET_LOC: {
+				anyraid_map_loc_entry_t *amle =
+				    &entry->ame_u.ame_amle;
+				if (par_cnt == 0) {
+					(void) printf("loc %u:", cur_tile);
+					cur_tile++;
+				}
+				(void) printf("\td%u o%u,", amle_get_disk(amle),
+				    amle_get_offset(amle));
+				par_cnt = (par_cnt + 1) % (var->vd_nparity + 1);
+				if (par_cnt == 0)
+					(void) printf("\n");
+				break;
+			}
+			default:
+				(void) printf("Invalid entry type %d, "
+				    "aborting\n", type);
+				break;
+		}
+		if (allocated)
+			kmem_free(buf, size);
+	}
+	if (map_buf)
+		abd_return_buf(map_abds[map], map_buf,
+		    abd_get_size(map_abds[map]));
+
+	var->vd_tile_size = tile_size;
+
+	for (i = 0; i < ARRAY_SIZE(map_abds); i++)
+		abd_free(map_abds[i]);
+
+	return;
+
+}
+
+/*
+ * Print the anyraid maps on disk. With verbosity == 2, we use the normal
+ * mapping-selection logic that we use during import; with higher verbosity, we
+ * print them all.
+ */
+static void
+zdb_print_anyraid_ondisk_maps(vdev_t *vd, int verbosity)
+{
+	int child = 0;
+
+	uint64_t ashift = vd->vdev_ashift;
+	uint64_t header_size = VDEV_ANYRAID_MAP_HEADER_SIZE(ashift);
+	spa_config_enter(spa, SCL_ZIO, FTAG, RW_READER);
+	if (verbosity == 2) {
+		avl_tree_t t;
+		avl_create(&t, vdev_anyraid_header_compar,
+		    sizeof (anyraid_header_t),
+		    offsetof(anyraid_header_t, ah_node));
+		int error = vdev_anyraid_open_mappings(
+		    vd->vdev_child[child], &t);
+		if (error != 0 && avl_numnodes(&t) == 0) {
+			(void) printf("Could not print mapping: %s\n",
+			    strerror(error));
+			spa_config_exit(spa, SCL_ZIO, FTAG);
+			avl_destroy(&t);
+			return;
+		}
+		anyraid_header_t *header = avl_first(&t);
+		(void) printf("anyraid map %d:\n", header->ah_mapping);
+		print_anyraid_mapping(vd, child, header);
+
+		void *cookie = NULL;
+		while ((header = avl_destroy_nodes(&t, &cookie)) != NULL) {
+			free_header(header, header_size);
+			kmem_free(header, sizeof (*header));
+		}
+		avl_destroy(&t);
+	} else if (verbosity == 3) {
+		for (int i = 0; i < VDEV_ANYRAID_MAP_COPIES; i++) {
+			(void) printf("anyraid map %d:\n", i);
+			anyraid_header_t header;
+			int error = vdev_anyraid_open_header(
+			    vd->vdev_child[child], i, &header);
+			if (error != 0) {
+				(void) printf("Could not print mapping: %s\n",
+				    strerror(error));
+				spa_config_exit(spa, SCL_ZIO, FTAG);
+				return;
+			}
+			print_anyraid_mapping(vd, child, &header);
+			free_header(&header, header_size);
+		}
+	} else {
+		for (; child < vd->vdev_children; child++) {
+			for (int i = 0; i < VDEV_ANYRAID_MAP_COPIES; i++) {
+				(void) printf("anyraid map %d %d:\n", child, i);
+				anyraid_header_t header;
+				int error = vdev_anyraid_open_header(
+				    vd->vdev_child[child], i, &header);
+				if (error != 0) {
+					(void) printf("Could not print "
+					    "mapping: %s\n", strerror(error));
+					continue;
+				}
+				print_anyraid_mapping(vd, child, &header);
+				free_header(&header, header_size);
+			}
+		}
+
+	}
+	spa_config_exit(spa, SCL_ZIO, FTAG);
+}
+
+/*
+ * Print the loaded version of the map for the provided anyraid vdev.
+ */
+static void
+zdb_dump_anyraid_map_vdev(vdev_t *vd, int verbosity)
+{
+	ASSERT3P(vd->vdev_ops, ==, &vdev_anyraid_ops);
+	vdev_anyraid_t *var = vd->vdev_tsd;
+
+	(void) printf("\t%-5s%11llu   %s %#16llx\n",
+	    "vdev", (u_longlong_t)vd->vdev_id,
+	    "tile_size", (u_longlong_t)var->vd_tile_size);
+	(void) printf("\t%-8s%8llu", "tiles",
+	    (u_longlong_t)avl_numnodes(&var->vd_tile_map));
+	if (var->vd_checkpoint_tile != INT64_MAX) {
+		(void) printf(".  %-12s %10lld\n", "checkpoint tile",
+		    (longlong_t)var->vd_checkpoint_tile);
+	} else {
+		(void) printf("\n");
+	}
+
+	(void) printf("\t%16s   %12s   %13s\n", "----------------",
+	    "------------", "-------------");
+
+	anyraid_tile_t *cur = avl_first(&var->vd_tile_map);
+	anyraid_tile_node_t *curn = cur != NULL ?
+	    list_head(&cur->at_list) : NULL;
+	while (cur) {
+		(void) printf("\t%-8s%8llu   %-8s%04llx   %-11s%02llx\n",
+		    "tile", (u_longlong_t)cur->at_tile_id,
+		    "offset", (u_longlong_t)curn->atn_offset,
+		    "disk", (u_longlong_t)curn->atn_disk);
+		curn = list_next(&cur->at_list, curn);
+		if (curn == NULL) {
+			cur = AVL_NEXT(&var->vd_tile_map, cur);
+			curn = cur != NULL ? list_head(&cur->at_list) : NULL;
+		}
+	}
+
+	(void) printf("\n");
+	if (verbosity > 0)
+		zdb_print_anyraid_tile_layout(vd);
+
+	if (verbosity > 1)
+		zdb_print_anyraid_ondisk_maps(vd, verbosity);
+}
+
+static int
+zdb_dump_anyraid_map(char *vdev_str, spa_t *spa, int verbosity)
+{
+	vdev_t *rvd, *vd;
+
+	/* A specific vdev. */
+	if (vdev_str != NULL) {
+		vd = zdb_vdev_lookup(spa->spa_root_vdev, vdev_str);
+		if (vd == NULL) {
+			(void) printf("Invalid vdev: %s\n", vdev_str);
+			return (EINVAL);
+		}
+		if (vd->vdev_ops != &vdev_anyraid_ops &&
+		    (vd->vdev_parent == NULL ||
+		    (vd = vd->vdev_parent)->vdev_ops != &vdev_anyraid_ops)) {
+			(void) printf("Not an anyraid vdev: %s\n", vdev_str);
+			return (EINVAL);
+		}
+
+		(void) printf("\nAnyRAID tiles:\n");
+		zdb_dump_anyraid_map_vdev(vd, verbosity);
+		return (0);
+	}
+
+	(void) printf("\nAnyRAID tiles:\n");
+	/* All anyraid vdevs. */
+	rvd = spa->spa_root_vdev;
+	for (uint64_t c = 0; c < rvd->vdev_children; c++) {
+		vd = rvd->vdev_child[c];
+		if (vd->vdev_ops == &vdev_anyraid_ops)
+			zdb_dump_anyraid_map_vdev(vd, verbosity);
+	}
+	return (0);
+}
+
 int
 main(int argc, char **argv)
 {
-	int c;
+	int c, long_index;
+	boolean_t opt_anyraid_map = B_FALSE;
 	int dump_all = 1;
 	int verbose = 0;
 	int error = 0;
@@ -10266,12 +10821,14 @@ main(int argc, char **argv)
 		    ARG_BLOCK_BIN_MODE},
 		{"class",		required_argument,	NULL,
 		    ARG_BLOCK_CLASSES},
+		{"anyraid-map",		no_argument,		NULL,
+		    ARG_ANYRAID_MAP},
 		{0, 0, 0, 0}
 	};
 
 	while ((c = getopt_long(argc, argv,
 	    "AbBcCdDeEfFGhHiI:kK:lLmMNo:Op:PqrRsSt:TuU:vVx:XYyZ",
-	    long_options, NULL)) != -1) {
+	    long_options, &long_index)) != -1) {
 		switch (c) {
 		case 'b':
 		case 'B':
@@ -10416,7 +10973,7 @@ main(int argc, char **argv)
 					    "--class=\"%s\" must be a "
 					    "comma-separated list of either "
 					    "\"normal\", \"special\", "
-					    "\"asize\" or \"other\"; "
+					    "\"dedup\" or \"other\"; "
 					    "got \"%s\"\n",
 					    optarg, next);
 					usage();
@@ -10427,13 +10984,17 @@ main(int argc, char **argv)
 				(void) fprintf(stderr,
 				    "--class= must be a comma-separated "
 				    "list of either \"normal\", \"special\", "
-				    "\"asize\" or \"other\"; got empty\n");
+				    "\"dedup\" or \"other\"; got empty\n");
 				usage();
 			}
 
 			free(buf);
 			break;
 		}
+		case ARG_ANYRAID_MAP:
+			opt_anyraid_map = B_TRUE;
+			dump_all = 0;
+			break;
 		default:
 			usage();
 			break;
@@ -10872,6 +11433,16 @@ retry_lookup:
 	argc--;
 	if (dump_opt['r']) {
 		error = zdb_copy_object(os, object, argv[1]);
+	} else if (opt_anyraid_map) {
+		if (argc == 0)
+			error = zdb_dump_anyraid_map(NULL, spa, verbose);
+		else
+			for (int i = 0; i < argc; i++) {
+				error = zdb_dump_anyraid_map(argv[i], spa,
+				    verbose);
+				if (error != 0)
+					break;
+			}
 	} else if (!dump_opt['R']) {
 		flagbits['d'] = ZOR_FLAG_DIRECTORY;
 		flagbits['f'] = ZOR_FLAG_PLAIN_FILE;
@@ -10928,6 +11499,7 @@ retry_lookup:
 		flagbits['g'] = ZDB_FLAG_GBH;
 		flagbits['i'] = ZDB_FLAG_INDIRECT;
 		flagbits['r'] = ZDB_FLAG_RAW;
+		flagbits['t'] = ZDB_FLAG_BIRTH;
 		flagbits['v'] = ZDB_FLAG_VERBOSE;
 
 		for (int i = 0; i < argc; i++)

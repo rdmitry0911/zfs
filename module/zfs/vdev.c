@@ -47,11 +47,11 @@
 #include <sys/arc.h>
 #include <sys/zil.h>
 #include <sys/dsl_scan.h>
-#include <sys/vdev_raidz.h>
 #include <sys/abd.h>
 #include <sys/vdev_initialize.h>
 #include <sys/vdev_trim.h>
 #include <sys/vdev_raidz.h>
+#include <sys/vdev_anyraid.h>
 #include <sys/zvol.h>
 #include <sys/zfs_ratelimit.h>
 #include "zfs_prop.h"
@@ -271,6 +271,7 @@ static vdev_ops_t *const vdev_ops_table[] = {
 	&vdev_missing_ops,
 	&vdev_hole_ops,
 	&vdev_indirect_ops,
+	&vdev_anyraid_ops,
 	NULL
 };
 
@@ -338,6 +339,21 @@ vdev_derive_alloc_bias(const char *bias)
 }
 
 uint64_t
+vdev_default_min_attach_size(vdev_t *vd)
+{
+	return (vdev_get_min_asize(vd));
+}
+
+uint64_t
+vdev_get_min_attach_size(vdev_t *vd)
+{
+	vdev_t *pvd = vd->vdev_parent;
+	if (vd == vd->vdev_top)
+		pvd = vd;
+	return (pvd->vdev_ops->vdev_op_min_attach_size(pvd));
+}
+
+uint64_t
 vdev_default_psize(vdev_t *vd, uint64_t asize, uint64_t txg)
 {
 	ASSERT0(asize % (1ULL << vd->vdev_top->vdev_ashift));
@@ -369,9 +385,10 @@ vdev_default_asize(vdev_t *vd, uint64_t psize, uint64_t txg)
 }
 
 uint64_t
-vdev_default_min_asize(vdev_t *vd)
+vdev_default_min_asize(vdev_t *pvd, vdev_t *cvd)
 {
-	return (vd->vdev_min_asize);
+	(void) cvd;
+	return (pvd->vdev_min_asize);
 }
 
 /*
@@ -400,7 +417,7 @@ vdev_get_min_asize(vdev_t *vd)
 		return (P2ALIGN_TYPED(vd->vdev_asize, 1ULL << vd->vdev_ms_shift,
 		    uint64_t));
 
-	return (pvd->vdev_ops->vdev_op_min_asize(pvd));
+	return (pvd->vdev_ops->vdev_op_min_asize(pvd, vd));
 }
 
 void
@@ -438,6 +455,22 @@ vdev_get_nparity(vdev_t *vd)
 		nparity = vd->vdev_ops->vdev_op_nparity(vd);
 
 	return (nparity);
+}
+
+/*
+ * Get the number of failed children that every block of a top-level vdev
+ * survives.  It is the parity level, except for a vdev that holds blocks of
+ * a lower parity as well, which a raidz vdev with a parity-epoch table may.
+ * Whatever the vdev claims about its redundancy, to open, to offline a child
+ * or to sit one out, must hold for those blocks too.
+ */
+uint64_t
+vdev_get_min_nparity(vdev_t *vd)
+{
+	if (vd->vdev_ops->vdev_op_min_nparity != NULL)
+		return (vd->vdev_ops->vdev_op_min_nparity(vd));
+
+	return (vdev_get_nparity(vd));
 }
 
 static int
@@ -870,6 +903,8 @@ vdev_alloc(spa_t *spa, vdev_t **vdp, nvlist_t *nv, vdev_t *parent, uint_t id,
 	if (ops != &vdev_root_ops && spa->spa_root_vdev == NULL)
 		return (SET_ERROR(EINVAL));
 
+	if (ops == &vdev_anyraid_ops && parent->vdev_ops != &vdev_root_ops)
+		return (SET_ERROR(EINVAL));
 	/*
 	 * Determine whether we're a log vdev.
 	 */
@@ -906,6 +941,26 @@ vdev_alloc(spa_t *spa, vdev_t **vdp, nvlist_t *nv, vdev_t *parent, uint_t id,
 		    !spa_feature_is_enabled(spa, SPA_FEATURE_DRAID)) {
 			return (SET_ERROR(ENOTSUP));
 		}
+
+		/* spa_vdev_add() expects feature to be enabled */
+		if (ops == &vdev_anyraid_ops &&
+		    spa->spa_load_state != SPA_LOAD_CREATE &&
+		    !spa_feature_is_enabled(spa, SPA_FEATURE_ANYRAID)) {
+			return (SET_ERROR(ENOTSUP));
+		}
+	}
+
+	/*
+	 * vdev_raidz_init() puts in force the parity-epoch table of a config,
+	 * which only vdev_raidz_parity_epochs_set() makes, together with the
+	 * vdev ZAP copy and the feature that keep it.  The config of a vdev
+	 * that pool creation or vdev add makes cannot carry one.
+	 */
+	if (alloctype == VDEV_ALLOC_ADD && ops == &vdev_raidz_ops &&
+	    nvlist_exists(nv, ZPOOL_CONFIG_RAIDZ_PARITY_EPOCHS)) {
+		zfs_dbgmsg("%s: refusing the parity-epoch table in the config "
+		    "of a new raidz vdev", spa_name(spa));
+		return (SET_ERROR(EINVAL));
 	}
 
 	/*
@@ -1746,6 +1801,12 @@ vdev_metaslab_init(vdev_t *vd, uint64_t txg)
 		metaslab_fini(slog_ms);
 		VERIFY0(metaslab_init(vd->vdev_log_mg, slog_msid, sm_obj, txg,
 		    &vd->vdev_ms[slog_msid]));
+
+		metaslab_t *msp = vd->vdev_ms[slog_msid];
+		if (vd->vdev_ops == &vdev_anyraid_ops &&
+		    !vdev_anyraid_mapped(vd, msp->ms_start, txg)) {
+			vdev_anyraid_map(vd, msp->ms_start);
+		}
 	}
 
 	if (txg == 0)
@@ -1777,8 +1838,8 @@ vdev_metaslab_fini(vdev_t *vd)
 	if (vd->vdev_checkpoint_sm != NULL) {
 		ASSERT(spa_feature_is_active(vd->vdev_spa,
 		    SPA_FEATURE_POOL_CHECKPOINT));
-		vd->vdev_spa->spa_checkpoint_info.sci_dspace -=
-		    vd->vdev_stat.vs_checkpoint_space;
+		atomic_sub_64(&vd->vdev_spa->spa_checkpoint_info.sci_dspace,
+		    vd->vdev_stat.vs_checkpoint_space);
 		vd->vdev_stat.vs_checkpoint_space = 0;
 		space_map_close(vd->vdev_checkpoint_sm);
 		/*
@@ -2608,6 +2669,14 @@ vdev_validate(vdev_t *vd)
 	}
 
 	/*
+	 * spa_ld_label_layout() only reads again the labels of the leaves
+	 * whose label here is newer than the config.
+	 */
+	if (nvlist_lookup_uint64(label, ZPOOL_CONFIG_POOL_TXG,
+	    &vd->vdev_label_txg) != 0)
+		vd->vdev_label_txg = 0;
+
+	/*
 	 * Determine if this vdev has been split off into another
 	 * pool.  If so, then refuse to open it.
 	 */
@@ -3120,6 +3189,8 @@ vdev_metaslab_set_size(vdev_t *vd)
 		if ((asize >> ms_shift) > zfs_vdev_ms_count_limit)
 			ms_shift = highbit64(asize / zfs_vdev_ms_count_limit);
 	}
+	if (vd->vdev_ops->vdev_op_metaslab_size)
+		vd->vdev_ops->vdev_op_metaslab_size(vd, &ms_shift);
 
 	vd->vdev_ms_shift = ms_shift;
 	ASSERT3U(vd->vdev_ms_shift, >=, SPA_MAXBLOCKSHIFT);
@@ -3538,9 +3609,10 @@ vdev_dtl_reassess_impl(vdev_t *vd, uint64_t txg, uint64_t scrub_txg,
 			if (t == DTL_PARTIAL) {
 				/* i.e. non-zero */
 				minref = 1;
-			} else if (vdev_get_nparity(vd) != 0) {
-				/* RAIDZ, DRAID */
-				minref = vdev_get_nparity(vd) + 1;
+			} else if (vdev_get_nparity(vd) != 0 ||
+			    vd->vdev_ops == &vdev_anyraid_ops) {
+				/* RAIDZ, DRAID, AnyRAID */
+				minref = vdev_get_min_nparity(vd) + 1;
 				if (vd->vdev_ops == &vdev_draid_ops) {
 					vdev_draid_config_t *vdc = vd->vdev_tsd;
 					minref = vdc->vdc_nparity + 1;
@@ -4168,8 +4240,9 @@ vdev_load(vdev_t *vd)
 			 */
 			vd->vdev_stat.vs_checkpoint_space =
 			    -space_map_allocated(vd->vdev_checkpoint_sm);
-			vd->vdev_spa->spa_checkpoint_info.sci_dspace +=
-			    vd->vdev_stat.vs_checkpoint_space;
+			atomic_add_64(
+			    &vd->vdev_spa->spa_checkpoint_info.sci_dspace,
+			    vd->vdev_stat.vs_checkpoint_space);
 		} else if (error != 0) {
 			vdev_dbgmsg(vd, "vdev_load: failed to retrieve "
 			    "checkpoint space map object from vdev ZAP "
@@ -4462,13 +4535,16 @@ vdev_psize_to_asize(vdev_t *vd, uint64_t psize)
  * aligned properly, which can result in sizes changing when passing back forth
  * through the asize/psize conversion logic. This can lead to frees and
  * allocations not matching in size, which is problematic.
+ *
+ * The requirement can depend on the layout in force, so the txg the allocation
+ * is made in is passed, as it is to vdev_psize_to_asize_txg().
  */
 uint64_t
-vdev_alloc_factor(vdev_t *vd)
+vdev_alloc_factor(vdev_t *vd, uint64_t txg)
 {
 	if (vd->vdev_ops->vdev_op_alloc_factor == NULL)
 		return (1ULL << vd->vdev_ashift);
-	return (vd->vdev_ops->vdev_op_alloc_factor(vd));
+	return (vd->vdev_ops->vdev_op_alloc_factor(vd, txg));
 }
 
 /*
@@ -5316,14 +5392,6 @@ vdev_stat_update(zio_t *zio, uint64_t psize)
 	vdev_t *vd = zio->io_vd ? zio->io_vd : rvd;
 	vdev_t *pvd;
 	uint64_t txg = zio->io_txg;
-/* Suppress ASAN false positive */
-#ifdef __SANITIZE_ADDRESS__
-	vdev_stat_t *vs = vd ? &vd->vdev_stat : NULL;
-	vdev_stat_ex_t *vsx = vd ? &vd->vdev_stat_ex : NULL;
-#else
-	vdev_stat_t *vs = &vd->vdev_stat;
-	vdev_stat_ex_t *vsx = &vd->vdev_stat_ex;
-#endif
 	zio_type_t type = zio->io_type;
 	int flags = zio->io_flags;
 
@@ -5352,6 +5420,8 @@ vdev_stat_update(zio_t *zio, uint64_t psize)
 			return;
 
 		ASSERT(vd == zio->io_vd);
+		vdev_stat_t *vs = &vd->vdev_stat;
+		vdev_stat_ex_t *vsx = &vd->vdev_stat_ex;
 
 		if (flags & ZIO_FLAG_IO_BYPASS)
 			return;
@@ -6205,7 +6275,7 @@ vdev_xlate_walk(vdev_t *vd, const zfs_range_seg64_t *logical_rs,
 	}
 }
 
-static char *
+char *
 vdev_name(vdev_t *vd, char *buf, int buflen)
 {
 	if (vd->vdev_path == NULL) {
@@ -6419,7 +6489,7 @@ vdev_prop_set(spa_t *spa, nvlist_t *innvl, nvlist_t *outnvl)
 	spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
 	if ((vd = spa_lookup_by_guid(spa, vdev_guid, B_TRUE)) == NULL) {
 		spa_config_exit(spa, SCL_CONFIG, FTAG);
-		return (SET_ERROR(ENOENT));
+		return (SET_ERROR(ENODEV));
 	}
 
 	/* Check that vdev has a zap we can use */
@@ -6472,7 +6542,7 @@ vdev_prop_set(spa_t *spa, nvlist_t *innvl, nvlist_t *outnvl)
 			spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
 			vd = spa_lookup_by_guid(spa, vdev_guid, B_TRUE);
 			if (vd == NULL && error == 0)
-				error = SET_ERROR(ENOENT);
+				error = SET_ERROR(ENODEV);
 			break;
 		case VDEV_PROP_ALLOCATING:
 			if (nvpair_value_uint64(elem, &intval) != 0) {
@@ -6493,7 +6563,7 @@ vdev_prop_set(spa_t *spa, nvlist_t *innvl, nvlist_t *outnvl)
 			spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
 			vd = spa_lookup_by_guid(spa, vdev_guid, B_TRUE);
 			if (vd == NULL && error == 0)
-				error = SET_ERROR(ENOENT);
+				error = SET_ERROR(ENODEV);
 			break;
 		case VDEV_PROP_FAILFAST:
 			if (nvpair_value_uint64(elem, &intval) != 0 ||
@@ -6532,7 +6602,7 @@ vdev_prop_set(spa_t *spa, nvlist_t *innvl, nvlist_t *outnvl)
 						sitouts++;
 					}
 				}
-				if (sitouts >= vdev_get_nparity(pvd)) {
+				if (sitouts >= vdev_get_min_nparity(pvd)) {
 					error = ZFS_ERR_TOO_MANY_SITOUTS;
 					break;
 				}
@@ -6721,7 +6791,7 @@ vdev_prop_get(spa_t *spa, nvlist_t *innvl, nvlist_t *outnvl)
 	spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
 	if ((vd = spa_lookup_by_guid(spa, vdev_guid, B_TRUE)) == NULL) {
 		spa_config_exit(spa, SCL_CONFIG, FTAG);
-		return (SET_ERROR(ENOENT));
+		return (SET_ERROR(ENODEV));
 	}
 
 	/*
@@ -6823,7 +6893,7 @@ vdev_prop_get(spa_t *spa, nvlist_t *innvl, nvlist_t *outnvl)
 				continue;
 			case VDEV_PROP_PARITY:
 				vdev_prop_add_list(outnvl, propname, NULL,
-				    vdev_get_nparity(vd), ZPROP_SRC_NONE);
+				    vdev_get_min_nparity(vd), ZPROP_SRC_NONE);
 				continue;
 			case VDEV_PROP_FDOMAIN:
 			case VDEV_PROP_FGROUP:
@@ -7199,6 +7269,68 @@ vdev_prop_get(spa_t *spa, nvlist_t *innvl, nvlist_t *outnvl)
 					break;
 				}
 				break;
+			case VDEV_PROP_ANYRAID_CAP_TILES:
+			{
+				vdev_t *pvd = vd->vdev_parent;
+				uint64_t total = 0;
+				if (vd->vdev_ops == &vdev_anyraid_ops) {
+					vdev_anyraid_t *var = vd->vdev_tsd;
+					for (int i = 0; i < vd->vdev_children;
+					    i++) {
+						total += var->vd_children[i]
+						    ->van_capacity;
+					}
+				} else if (pvd && pvd->vdev_ops ==
+				    &vdev_anyraid_ops) {
+					vdev_anyraid_t *var = pvd->vdev_tsd;
+					total = var->vd_children[vd->vdev_id]
+					    ->van_capacity;
+				} else {
+					continue;
+				}
+				vdev_prop_add_list(outnvl, propname,
+				    NULL, total, ZPROP_SRC_NONE);
+				continue;
+			}
+			case VDEV_PROP_ANYRAID_NUM_TILES:
+			{
+				vdev_t *pvd = vd->vdev_parent;
+				uint64_t total = 0;
+				if (vd->vdev_ops == &vdev_anyraid_ops) {
+					vdev_anyraid_t *var = vd->vdev_tsd;
+					for (int i = 0; i < vd->vdev_children;
+					    i++) {
+						total += var->vd_children[i]
+						    ->van_next_offset;
+					}
+				} else if (pvd && pvd->vdev_ops ==
+				    &vdev_anyraid_ops) {
+					vdev_anyraid_t *var = pvd->vdev_tsd;
+					total = var->vd_children[vd->vdev_id]
+					    ->van_next_offset;
+				} else {
+					continue;
+				}
+				vdev_prop_add_list(outnvl, propname,
+				    NULL, total, ZPROP_SRC_NONE);
+				continue;
+			}
+			case VDEV_PROP_ANYRAID_TILE_SIZE:
+			{
+				vdev_t *pvd = vd->vdev_parent;
+				vdev_anyraid_t *var = NULL;
+				if (vd->vdev_ops == &vdev_anyraid_ops) {
+					var = vd->vdev_tsd;
+				} else if (pvd && pvd->vdev_ops ==
+				    &vdev_anyraid_ops) {
+					var = pvd->vdev_tsd;
+				} else {
+					continue;
+				}
+				vdev_prop_add_list(outnvl, propname,
+				    NULL, var->vd_tile_size, ZPROP_SRC_NONE);
+				continue;
+			}
 			default:
 				err = ENOENT;
 				break;

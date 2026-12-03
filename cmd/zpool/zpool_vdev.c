@@ -67,6 +67,7 @@
 #include "zpool_util.h"
 #include <sys/zfs_context.h>
 #include <sys/stat.h>
+#include <sys/vdev_anyraid.h>
 
 /*
  * For any given vdev specification, we can have multiple errors.  The
@@ -421,7 +422,8 @@ is_raidz_mirror(replication_level_t *a, replication_level_t *b,
 {
 	if ((strcmp(a->zprl_type, "raidz") == 0 ||
 	    strcmp(a->zprl_type, "draid") == 0) &&
-	    strcmp(b->zprl_type, "mirror") == 0) {
+	    (strcmp(b->zprl_type, "mirror") == 0 ||
+	    strcmp(b->zprl_type, "anymirror") == 0)) {
 		*raidz = a;
 		*mirror = b;
 		return (B_TRUE);
@@ -547,7 +549,9 @@ rep_consistent(replication_level_t *lastrep, replication_level_t *rep,
 			    (u_longlong_t)rep->zprl_parity,
 			    rep->zprl_type);
 		return (B_FALSE);
-	} else if (lastrep->zprl_children != rep->zprl_children) {
+	} else if (lastrep->zprl_children !=
+	    rep->zprl_children && strcmp(rep->zprl_type,
+	    VDEV_TYPE_ANYMIRROR) != 0) {
 		if (fatal)
 			vdev_error(
 			    "mismatched replication level: "
@@ -566,9 +570,17 @@ rep_consistent(replication_level_t *lastrep, replication_level_t *rep,
  * Given a list of toplevel vdevs, return the current replication level.  If
  * the config is inconsistent, then NULL is returned.  If 'fatal' is set, then
  * an error message will be displayed for each self-inconsistent vdev.
+ *
+ * Normal vdevs must all match each other.  Special and dedup vdevs are each
+ * compared with the normal vdevs, and not with one another, so they may
+ * differ from each other as long as each one satisfies the normal vdevs.  If
+ * the list has no normal vdevs, special and dedup vdevs are compared with
+ * 'normal' (the replication level of an existing pool) when it is given, or
+ * else with each other.
  */
 static replication_level_t *
-get_replication(nvlist_t *nvroot, boolean_t fatal)
+get_replication(nvlist_t *nvroot, boolean_t fatal,
+    replication_level_t *normal)
 {
 	nvlist_t **top;
 	uint_t t, toplevels;
@@ -580,7 +592,7 @@ get_replication(nvlist_t *nvroot, boolean_t fatal)
 	replication_level_t lastbias = {0};
 	replication_level_t rep;
 	replication_level_t *ret;
-	replication_level_t *same, *other;
+	replication_level_t *ref;
 	boolean_t dontreport;
 
 	ret = safe_malloc(sizeof (replication_level_t));
@@ -588,10 +600,19 @@ get_replication(nvlist_t *nvroot, boolean_t fatal)
 	verify(nvlist_lookup_nvlist_array(nvroot, ZPOOL_CONFIG_CHILDREN,
 	    &top, &toplevels) == 0);
 
-	for (t = 0; t < toplevels; t++) {
+	/*
+	 * Walk the toplevel vdevs twice: normal vdevs on the first pass and
+	 * special and dedup vdevs on the second, so that the latter can be
+	 * compared with the normal vdevs regardless of their order.
+	 */
+	for (t = 0; t < 2 * toplevels; t++) {
 		uint64_t is_log = B_FALSE;
 
-		nv = top[t];
+		nv = top[t % toplevels];
+		rep.zprl_bias = nvlist_exists(nv,
+		    ZPOOL_CONFIG_ALLOCATION_BIAS);
+		if (rep.zprl_bias != (t >= toplevels))
+			continue;
 
 		/*
 		 * For separate logs we ignore the top level vdev replication
@@ -635,11 +656,11 @@ get_replication(nvlist_t *nvroot, boolean_t fatal)
 			rep.zprl_children = 0;
 
 			if (strcmp(type, VDEV_TYPE_RAIDZ) == 0 ||
-			    strcmp(type, VDEV_TYPE_DRAID) == 0) {
+			    strcmp(type, VDEV_TYPE_DRAID) == 0 ||
+			    strcmp(type, VDEV_TYPE_ANYMIRROR) == 0) {
 				verify(nvlist_lookup_uint64(nv,
 				    ZPOOL_CONFIG_NPARITY,
 				    &rep.zprl_parity) == 0);
-				assert(rep.zprl_parity != 0);
 			} else {
 				rep.zprl_parity = 0;
 			}
@@ -649,6 +670,7 @@ get_replication(nvlist_t *nvroot, boolean_t fatal)
 			 * already reported an error for this spec, so don't
 			 * bother doing it again.
 			 */
+			const char *orig_type = type;
 			type = NULL;
 			dontreport = 0;
 			vdev_size = -1LL;
@@ -754,7 +776,8 @@ get_replication(nvlist_t *nvroot, boolean_t fatal)
 				if (!dontreport &&
 				    (vdev_size != -1LL &&
 				    (llabs(size - vdev_size) >
-				    ZPOOL_FUZZ))) {
+				    ZPOOL_FUZZ)) && strcmp(orig_type,
+				    VDEV_TYPE_ANYMIRROR) != 0) {
 					if (ret != NULL)
 						free(ret);
 					ret = NULL;
@@ -775,25 +798,29 @@ get_replication(nvlist_t *nvroot, boolean_t fatal)
 
 		/*
 		 * At this point, we have the replication of the last toplevel
-		 * vdev in 'rep'.  Compare it to the last vdev of the same class
-		 * (normal, or special and dedup), and to the last vdev of the
-		 * other class.
+		 * vdev in 'rep'.  Compare a normal vdev to the previous normal
+		 * vdev, and a special or dedup vdev to the normal vdevs, all
+		 * of which have been seen by now.
 		 */
-		rep.zprl_bias = nvlist_exists(nv,
-		    ZPOOL_CONFIG_ALLOCATION_BIAS);
-		same = rep.zprl_bias ? &lastbias : &lastrep;
-		other = rep.zprl_bias ? &lastrep : &lastbias;
+		if (!rep.zprl_bias || lastrep.zprl_type != NULL)
+			ref = &lastrep;
+		else if (normal != NULL)
+			ref = normal;
+		else
+			ref = &lastbias;
 
-		if ((same->zprl_type != NULL &&
-		    !rep_consistent(same, &rep, fatal)) ||
-		    (other->zprl_type != NULL &&
-		    !rep_consistent(other, &rep, fatal))) {
+		if (ref->zprl_type != NULL &&
+		    !rep_consistent(ref, &rep, fatal)) {
 			free(ret);
 			ret = NULL;
 			if (!fatal)
 				return (NULL);
 		}
-		*same = rep;
+
+		if (rep.zprl_bias)
+			lastbias = rep;
+		else
+			lastrep = rep;
 	}
 
 	/*
@@ -831,7 +858,8 @@ check_replication(nvlist_t *config, nvlist_t *newroot)
 
 		verify(nvlist_lookup_nvlist(config, ZPOOL_CONFIG_VDEV_TREE,
 		    &nvroot) == 0);
-		if ((current = get_replication(nvroot, B_FALSE)) == NULL)
+		if ((current = get_replication(nvroot, B_FALSE, NULL)) ==
+		    NULL)
 			return (0);
 	}
 	/*
@@ -856,7 +884,7 @@ check_replication(nvlist_t *config, nvlist_t *newroot)
 	 * Get the replication level of the new vdev spec, reporting any
 	 * inconsistencies found.
 	 */
-	if ((new = get_replication(newroot, B_TRUE)) == NULL) {
+	if ((new = get_replication(newroot, B_TRUE, current)) == NULL) {
 		free(current);
 		return (-1);
 	}
@@ -1225,7 +1253,7 @@ is_device_in_use(nvlist_t *config, nvlist_t *nv, boolean_t force,
 }
 
 /*
- * Returns the parity level extracted from a raidz or draid type.
+ * Returns the parity level extracted from a raidz, anyraid, or draid type.
  * If the parity cannot be determined zero is returned.
  */
 static int
@@ -1251,6 +1279,22 @@ get_parity(const char *type)
 			if (errno != 0 || *end != '\0' ||
 			    parity < 1 || parity > VDEV_RAIDZ_MAXPARITY) {
 				return (0);
+			}
+		}
+	} else if (strncmp(type, VDEV_TYPE_ANYMIRROR,
+	    strlen(VDEV_TYPE_ANYMIRROR)) == 0) {
+		p = type + strlen(VDEV_TYPE_ANYMIRROR);
+
+		if (*p == '\0') {
+			/* when unspecified default to 1-parity mirror */
+			return (1);
+		} else {
+			char *end;
+			errno = 0;
+			parity = strtol(p, &end, 10);
+			if (errno != 0 || *end != '\0' ||
+			    parity < 0) {
+				return (-1);
 			}
 		}
 	} else if (strncmp(type, VDEV_TYPE_DRAID,
@@ -1310,6 +1354,18 @@ is_grouping(const char *type, int *mindev, int *maxdev)
 	if (maxdev != NULL)
 		*maxdev = INT_MAX;
 
+	if (strncmp(type, VDEV_TYPE_ANYMIRROR, strlen(VDEV_TYPE_ANYMIRROR)) ==
+	    0) {
+		nparity = get_parity(type);
+		if (nparity < 0)
+			return (NULL);
+		if (mindev != NULL)
+			*mindev = nparity + 1;
+		if (maxdev != NULL)
+			*maxdev = 255;
+		return (VDEV_TYPE_ANYMIRROR);
+	}
+
 	if (strcmp(type, "mirror") == 0) {
 		if (mindev != NULL)
 			*mindev = 2;
@@ -1342,6 +1398,23 @@ is_grouping(const char *type, int *mindev, int *maxdev)
 	}
 
 	return (NULL);
+}
+
+static int
+anyraid_config_by_type(nvlist_t *nv, const char *type)
+{
+	uint64_t nparity = 0;
+
+	if (strncmp(type, VDEV_TYPE_ANYMIRROR, strlen(VDEV_TYPE_ANYMIRROR)) !=
+	    0)
+		return (EINVAL);
+
+	nparity = (uint64_t)get_parity(type);
+
+	fnvlist_add_uint8(nv, ZPOOL_CONFIG_ANYRAID_PARITY_TYPE, VAP_MIRROR);
+	fnvlist_add_uint64(nv, ZPOOL_CONFIG_NPARITY, nparity);
+
+	return (0);
 }
 
 /*
@@ -1421,7 +1494,7 @@ draid_config_by_type(nvlist_t *nv, const char *type, uint64_t width,
 		}
 
 		if (suffix == 'c') {
-			if ((uint64_t)value > width ||
+			if (value == 0 || (uint64_t)value > width ||
 			    width % (uint64_t)value != 0) {
 				fprintf(stderr,
 				    "invalid number of dRAID disks; "
@@ -1471,7 +1544,7 @@ draid_config_by_type(nvlist_t *nv, const char *type, uint64_t width,
 
 	if (fgrps > 1 && nfdomain && nfdomain != children) {
 		fprintf(stderr, "invalid number of failure domains "
-		    "%d, must be %lu\n", nfdomain, children);
+		    "%d, must be %llu\n", nfdomain, (u_longlong_t)children);
 		return (EINVAL);
 	}
 
@@ -1621,9 +1694,9 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 		nv = NULL;
 
 		/*
-		 * If it's a mirror, raidz, or draid the subsequent arguments
-		 * are its leaves -- until we encounter the next mirror,
-		 * raidz or draid.
+		 * If it's a mirror, raidz, anyraid, or draid the subsequent
+		 * arguments are its leaves -- until we encounter the next
+		 * mirror, raidz, anyraid, or draid.
 		 */
 		if ((type = is_grouping(fulltype, &mindev, &maxdev)) != NULL) {
 			nvlist_t **child = NULL;
@@ -1703,6 +1776,7 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 			int nfdomain = 0, nfgroup = 0;
 			int fdndev = 0, fgndev = 0;
 			int fdndev_prev = 0, fgndev_prev = 0;
+			int nbefore = 0;
 
 			for (c = 1; c < argc; c++) {
 				if (is_grouping(argv[c], NULL, NULL) != NULL)
@@ -1710,7 +1784,7 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 
 				if (strcmp(argv[c], "fgroup") == 0 ||
 				    strcmp(argv[c], "failure_group") == 0) {
-					if (fgndev_prev &&
+					if (nfgroup > 1 &&
 					    fgndev_prev != fgndev)
 						break;
 					fgndev_prev = fgndev;
@@ -1721,7 +1795,7 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 
 				if (strcmp(argv[c], "fdomain") == 0 ||
 				    strcmp(argv[c], "failure_domain") == 0) {
-					if (fdndev_prev &&
+					if (nfdomain > 1 &&
 					    fdndev_prev != fdndev)
 						break;
 					fdndev_prev = fdndev;
@@ -1734,6 +1808,8 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 					fgndev++;
 				if (nfdomain)
 					fdndev++;
+				if (!nfgroup && !nfdomain)
+					nbefore++;
 
 				children++;
 				child = realloc(child,
@@ -1831,6 +1907,17 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 				goto spec_out;
 			}
 
+			if ((nfgroup || nfdomain) && nbefore != 0) {
+				(void) fprintf(stderr, "invalid vdev "
+				    "specification: %s has %d devices before "
+				    "the first failure %s\n", argv[0], nbefore,
+				    nfgroup ? "group" : "domain");
+				for (c = 0; c < children; c++)
+					nvlist_free(child[c]);
+				free(child);
+				goto spec_out;
+			}
+
 			if (nfdomain) {
 				/* Put children in the right order */
 				nvlist_t **ch = NULL;
@@ -1889,6 +1976,15 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 					verify(nvlist_add_uint64(nv,
 					    ZPOOL_CONFIG_NPARITY,
 					    mindev - 1) == 0);
+				}
+				if (strcmp(type, VDEV_TYPE_ANYMIRROR) == 0) {
+					if (anyraid_config_by_type(nv, fulltype)
+					    != 0) {
+						for (c = 0; c < children; c++)
+							nvlist_free(child[c]);
+						free(child);
+						goto spec_out;
+					}
 				}
 				if (strcmp(type, VDEV_TYPE_DRAID) == 0) {
 					if (draid_config_by_type(nv,
