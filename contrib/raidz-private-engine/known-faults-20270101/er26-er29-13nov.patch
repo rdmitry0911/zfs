@@ -1,0 +1,846 @@
+Repairs for the PR19262 engine tree of 13 November 2026, for commit
+14fce62427d76507fbbb9bbd077f56456770395e of rdmitry0911/zfs.
+
+Apply in the top directory of that tree:  git apply --check FILE && git apply FILE
+Two files change, module/zfs/vdev_reloc_pages.c and vdev_reloc_store.c.
+Nothing changes on disk.
+
+1.     A cleanup pass and a normal import followed the pages of the engine's
+       root record by recursion, one stack frame for each page.  With about
+       22,500 separate ranges of old data the kernel stack ran over and the
+       machine stopped.  Now a loop.
+2.     Above about 65,000 ranges the buffer of that record was larger than
+       spl_kmem_alloc_max (1 MiB), kmem_alloc() returned NULL, and the import
+       wrote to it.  Now vmem_alloc().  The same for the store's list of cut
+       journal segments (above 26,214 of them under a pool checkpoint).
+3.     The reader refused a root record above 4 MiB (about 262,000 ranges),
+       which the store writes.  Now the reader takes what the store can write.
+       Not repaired here: starting the engine on a pool that already has more
+       than about 245,000 ranges suspends the pool.
+4.     The import put all records into one nvlist array, whose 31-bit size ends
+       at 67,108,863 records, and took about 1.2 KB of memory for each record.
+       Now the records are taken one by one, at about 0.3 KB.
+
+diff --git a/module/zfs/vdev_reloc_pages.c b/module/zfs/vdev_reloc_pages.c
+index 02d15d823c9b200009f956f3c1a2bf879b2c7602..1ff2d8d9515a84fc056c6dd160072b695a38008c 100644
+--- a/module/zfs/vdev_reloc_pages.c
++++ b/module/zfs/vdev_reloc_pages.c
+@@ -50,6 +50,28 @@ typedef struct engine_mchild {
+ 	engine_mref_t ref;
+ } engine_mchild_t;
+ 
++/*
++ * ER-26: the rows of a root on their way from the pages to the owners, in key
++ * order, in pieces that are freed one by one as their rows become owners.  An
++ * nvlist for each owner and an array of them took four times the memory of
++ * the owners, and its 31-bit size ended at 67,108,863 owners: an import above
++ * that failed a VERIFY.  count: rows with a version; tombstones are in the
++ * list but not in the count.
++ */
++#define	ENGINE_MPIECE_ROWS 800
++
++typedef struct engine_mpiece {
++	struct engine_mpiece *next;
++	uint_t count;
++	engine_mrow_t rows[ENGINE_MPIECE_ROWS];
++} engine_mpiece_t;
++
++typedef struct engine_mlist {
++	engine_mpiece_t *first;
++	engine_mpiece_t *last;
++	uint64_t count;
++} engine_mlist_t;
++
+ #define	ENGINE_M_PAYLOAD (ENGINE_STORE_PAGE - sizeof (engine_mheader_t))
+ #define	ENGINE_M_ROWS (ENGINE_M_PAYLOAD / sizeof (engine_mrow_t))
+ #define	ENGINE_M_CHILDREN (ENGINE_M_PAYLOAD / sizeof (engine_mchild_t))
+@@ -67,6 +89,20 @@ typedef struct engine_mnode {
+ 	uint64_t used;
+ } engine_mnode_t;
+ 
++/*
++ * ER-27: the bytes of a root record.  Its list of never converted ranges has no
++ * fixed size, so the bound is what the pages of the vdev can hold, in 31 bits:
++ * a root that a store could write can be read.  Each page of it is still
++ * checked by its place, this size, its generation and its hash.
++ */
++static boolean_t
++engine_root_bytes(const uint64_t *d)
++{
++	uint64_t stripe = d[13] * ENGINE_STORE_PAGE;
++	return (d[7] != 0 && stripe != 0 &&
++	    d[7] <= MIN(INT32_MAX, d[14] / stripe * ENGINE_M_PAYLOAD));
++}
++
+ static engine_mnode_t *
+ engine_mnode_alloc(void)
+ {
+@@ -163,7 +199,7 @@ typedef struct engine_pages {
+ 
+ static int engine_pages_grow(engine_mbatch_t *);
+ static int engine_pages_read(spa_t *, const uberblock_t *, nvlist_t **,
+-    zfs_range_tree_t *, boolean_t);
++    zfs_range_tree_t *, engine_mlist_t *);
+ static int engine_pages_reconcile(spa_t *, boolean_t);
+ static int engine_pages_control_repair(spa_t *, const engine_mcontrol_t *);
+ static boolean_t engine_store_extent(engine_t *, uint64_t, uint64_t);
+@@ -1097,46 +1133,84 @@ engine_mrows_order(engine_mrow_t *rows, uint_t total)
+ 	return (0);
+ }
+ 
++/* Append a row; a tombstone is not counted. */
++static void
++engine_mlist_add(engine_mlist_t *l, const engine_mrow_t *row)
++{
++	engine_mpiece_t *m = l->last;
++	if (m == NULL || m->count == ENGINE_MPIECE_ROWS) {
++		m = pr19262_alloc(sizeof (*m), KM_SLEEP);
++		m->next = NULL;
++		m->count = 0;
++		if (l->last != NULL)
++			l->last->next = m;
++		else
++			l->first = m;
++		l->last = m;
++	}
++	m->rows[m->count++] = *row;
++	l->count += row->data[6] != 3;
++}
++
++/* Free the first piece; returns the next.  The count stays. */
++static engine_mpiece_t *
++engine_mlist_shift(engine_mlist_t *l)
++{
++	engine_mpiece_t *m = l->first;
++	l->first = m->next;
++	if (l->first == NULL)
++		l->last = NULL;
++	kmem_free(m, sizeof (*m));
++	return (l->first);
++}
++
++static void
++engine_mlist_clear(engine_mlist_t *l)
++{
++	while (l->first != NULL)
++		(void) engine_mlist_shift(l);
++	l->count = 0;
++}
++
++/* The counted rows as an array: the mirror of a debug ztest. */
++static engine_mrow_t *
++engine_mlist_copy(const engine_mlist_t *l)
++{
++	engine_mrow_t *rows = pr19262_alloc(MAX(1, l->count) * sizeof (*rows),
++	    KM_SLEEP);
++	uint64_t at = 0;
++	for (const engine_mpiece_t *m = l->first; m != NULL; m = m->next)
++		for (uint_t i = 0; i < m->count; i++)
++			if (m->rows[i].data[6] != 3)
++				rows[at++] = m->rows[i];
++	VERIFY3U(at, ==, l->count);
++	return (rows);
++}
++
++/* The owners of a packed (codec 5) image, which one arena holds. */
+ static int
+-engine_mrows(engine_t *engine, nvlist_t *nv, engine_mrow_t **out, uint_t *count)
++engine_mlist_unpacked(engine_mlist_t *l, nvlist_t *nv)
+ {
+ 	nvlist_t **owners;
+ 	uint_t nr;
+-	if (nvlist_lookup_nvlist_array(nv, "owners", &owners, &nr) != 0)
++	if (nvlist_lookup_nvlist_array(nv, "owners", &owners, &nr) != 0 ||
++	    nr > 50000)
+ 		return (ENGINE_EINVAL(8));
+-	uint_t total = 0;
+-	for (uint_t i = 0; i < nr; i++) {
+-		uint64_t *p;
+-		uint_t np;
+-		if (nvlist_lookup_uint64_array(owners[i], "P", &p, &np) != 0 ||
+-		    np == 0 || np % 8 != 0 ||
+-		    np / 8 > engine_pages_row_limit(engine) - total)
+-			return (ENGINE_EINVAL(9));
+-		total += np / 8;
+-	}
+-	engine_mrow_t *rows = pr19262_zalloc(MAX(1, total) * sizeof (*rows),
+-	    KM_SLEEP);
+-	uint_t at = 0;
+-	int error = 0;
+ 	for (uint_t i = 0; i < nr; i++) {
+ 		uint64_t *v, *p;
+-		uint_t nv, np;
+-		if (nvlist_lookup_uint64_array(owners[i], "V", &v, &nv) != 0 ||
++		uint_t nn, np;
++		if (nvlist_lookup_uint64_array(owners[i], "V", &v, &nn) != 0 ||
+ 		    nvlist_lookup_uint64_array(owners[i], "P", &p, &np) != 0 ||
+-		    nv != 8) {
+-			error = ENGINE_EINVAL(19);
+-			break;
++		    nn != 8 || np == 0 || np % 8 != 0 || v[6] > 2)
++			return (ENGINE_EINVAL(9));
++		for (uint_t j = 0; j < np; j += 8) {
++			engine_mrow_t row;
++			engine_mrow_fill(&row, v, p + j, j == 0);
++			if (j != 0 && row.key[3] == 0)
++				return (ENGINE_EINVAL(19));
++			engine_mlist_add(l, &row);
+ 		}
+-		for (uint_t j = 0; j < np; j += 8)
+-			engine_mrow_fill(&rows[at++], v, p + j, j == 0);
+ 	}
+-	if (error == 0)
+-		error = engine_mrows_order(rows, total);
+-	if (error != 0) {
+-		kmem_free(rows, MAX(1, total) * sizeof (*rows));
+-		return (error);
+-	}
+-	*out = rows; *count = total;
+ 	return (0);
+ }
+ 
+@@ -1807,49 +1881,61 @@ engine_pages_mark_leaf(engine_mmarker_t *m, const engine_mref_t *ref)
+ 	return (0);
+ }
+ 
+-/* Mark every page reachable from a blob chain or a page-tree reference. */
++/*
++ * Mark every page reachable from a blob chain or a page-tree reference.  A
++ * blob chain is followed in a loop, not one kernel frame per page: the root
++ * record of a pool with 22,000 never converted ranges has more pages than the
++ * stack has room for.  Branches still recurse, by tree level.
++ */
+ static int
+-engine_pages_mark_ref(engine_mmarker_t *m, const engine_mref_t *ref)
++engine_pages_mark_ref(engine_mmarker_t *m, const engine_mref_t *start)
+ {
+ 	engine_t *engine = m->spa->spa_reloc;
+-	uint64_t index;
+-	if (ref->p == UINT64_MAX || engine_mref_empty(ref))
+-		return (0);
+-	if (!engine_mindex(engine, ref->p, &index))
+-		return (ENGINE_EINVAL(11));
+-	if (m->marked[index])
+-		return (0);
+-	m->marked[index] = 1;
+-	engine_mnode_t *n = engine->pages->cache[index];
+-	boolean_t owned = B_FALSE;
+-	if (n == NULL || n->dirty || !n->sealed ||
+-	    memcmp(&engine_mheader(n)->hash, &ref->hash,
+-	    sizeof (ref->hash)) != 0) {
+-		int error = engine_mread(m->spa, ref, &n);
+-		if (error != 0)
++	engine_mref_t walk = *start;
++	const engine_mref_t *ref = &walk;
++	for (;;) {
++		uint64_t index;
++		if (ref->p == UINT64_MAX || engine_mref_empty(ref))
++			return (0);
++		if (!engine_mindex(engine, ref->p, &index))
++			return (ENGINE_EINVAL(11));
++		if (m->marked[index])
++			return (0);
++		m->marked[index] = 1;
++		engine_mnode_t *n = engine->pages->cache[index];
++		boolean_t owned = B_FALSE;
++		if (n == NULL || n->dirty || !n->sealed ||
++		    memcmp(&engine_mheader(n)->hash, &ref->hash,
++		    sizeof (ref->hash)) != 0) {
++			int error = engine_mread(m->spa, ref, &n);
++			if (error != 0)
++				return (error);
++			owned = B_TRUE;
++		}
++		engine_mheader_t *h = engine_mheader(n);
++		int error = 0;
++		boolean_t follow = B_FALSE;
++		engine_pages_mark_io(m, n, ref->p, &ref->hash);
++		if (h->type == ENGINE_M_BRANCH) {
++			/* A level-1 branch's children are leaves. */
++			boolean_t leaves = h->level == 1 && m->target < 0 &&
++			    m->audit_ok == NULL;
++			engine_mchild_t *children = engine_mpayload(n);
++			for (uint_t i = 0; error == 0 && i < h->count; i++)
++				error = leaves ?
++				    engine_pages_mark_leaf(m,
++				    &children[i].ref) :
++				    engine_pages_mark_ref(m,
++				    &children[i].ref);
++		} else if (h->type == ENGINE_M_BLOB) {
++			memcpy(&walk, h->reserved, sizeof (walk));
++			follow = B_TRUE;
++		}
++		if (owned)
++			engine_mnode_free(n);
++		if (error != 0 || !follow)
+ 			return (error);
+-		owned = B_TRUE;
+-	}
+-	engine_mheader_t *h = engine_mheader(n);
+-	int error = 0;
+-	engine_pages_mark_io(m, n, ref->p, &ref->hash);
+-	if (h->type == ENGINE_M_BRANCH) {
+-		/* A level-1 branch's children are leaves. */
+-		boolean_t leaves = h->level == 1 && m->target < 0 &&
+-		    m->audit_ok == NULL;
+-		engine_mchild_t *children = engine_mpayload(n);
+-		for (uint_t i = 0; error == 0 && i < h->count; i++)
+-			error = leaves ?
+-			    engine_pages_mark_leaf(m, &children[i].ref) :
+-			    engine_pages_mark_ref(m, &children[i].ref);
+-	} else if (h->type == ENGINE_M_BLOB) {
+-		engine_mref_t next;
+-		memcpy(&next, h->reserved, sizeof (next));
+-		error = engine_pages_mark_ref(m, &next);
+ 	}
+-	if (owned)
+-		engine_mnode_free(n);
+-	return (error);
+ }
+ 
+ static void
+@@ -1985,7 +2071,7 @@ engine_ckpt_pins_build(spa_t *spa, const uberblock_t *cp)
+ 	    NULL, 0, 0);
+ 	nvlist_t *nv = NULL;
+ 	int error = cp->ub_pr19262[15] >= 6 ?
+-	    engine_pages_read(spa, cp, &nv, pins, B_FALSE) : ENOTSUP;
++	    engine_pages_read(spa, cp, &nv, pins, NULL) : ENOTSUP;
+ 	nvlist_free(nv);
+ 	uint64_t stripe = ENGINE_STORE_PAGE * engine->vd->vdev_children;
+ 	uint64_t pinned = zfs_range_tree_space(pins) / stripe;
+@@ -4151,14 +4237,15 @@ typedef struct engine_mreader {
+ 	spa_t *spa;
+ 	uint64_t generation;
+ 	zfs_range_tree_t *seen;
+-	engine_mrow_t *rows;
++	/* ER-26: where the rows go; NULL: they are checked and counted. */
++	engine_mlist_t *list;
+ 	uint_t count;
+-	uint_t capacity;
+ 	uint64_t last[4];
+ 	boolean_t have_last;
+-	uint64_t *tombs;
++	/* The head row of the owner being read, and if there is one. */
++	engine_mrow_t head;
++	boolean_t have_head;
+ 	uint_t tomb_count;
+-	uint_t tomb_capacity;
+ 	/* Dead version rows: none once deletes replace tombstoning. */
+ 	uint_t dead;
+ 	uint64_t levels;
+@@ -4181,40 +4268,27 @@ engine_mcollect(engine_mreader_t *r, const engine_mrow_t *row)
+ 			r->dead++;
+ 			return (0);
+ 		}
+-		if (r->tomb_count == r->tomb_capacity) {
+-			uint_t cap = r->tomb_capacity == 0 ? 64 :
+-			    r->tomb_capacity * 2;
+-			uint64_t *tombs = pr19262_alloc(cap * 2 *
+-			    sizeof (uint64_t), KM_SLEEP);
+-			if (r->tombs != NULL) {
+-				memcpy(tombs, r->tombs, r->tomb_count * 2 *
+-				    sizeof (uint64_t));
+-				kmem_free(r->tombs, r->tomb_capacity * 2 *
+-				    sizeof (uint64_t));
+-			}
+-			r->tombs = tombs;
+-			r->tomb_capacity = cap;
+-		}
+-		r->tombs[2 * r->tomb_count] = row->key[1];
+-		r->tombs[2 * r->tomb_count + 1] = row->key[2];
++		if (r->list != NULL)
++			engine_mlist_add(r->list, row);
+ 		r->tomb_count++;
+ 		return (0);
+ 	}
+-	if (r->count == r->capacity) {
+-		uint64_t wanted = r->capacity == 0 ? 64 :
+-		    (uint64_t)r->capacity * 2;
+-		uint_t cap = MIN(wanted, engine_pages_row_limit(engine));
+-		if (cap == r->capacity)
+-			return (EOVERFLOW);
+-		engine_mrow_t *rows = pr19262_alloc(cap * sizeof (*rows),
+-		    KM_SLEEP);
+-		if (r->rows != NULL) {
+-			memcpy(rows, r->rows, r->count * sizeof (*rows));
+-			kmem_free(r->rows, r->capacity * sizeof (*rows));
+-		}
+-		r->rows = rows; r->capacity = cap;
+-	}
+-	r->rows[r->count++] = *row;
++	if (r->count >= engine_pages_row_limit(engine))
++		return (SET_ERROR(EOVERFLOW));
++	/* An owner is a head and the retired versions that follow it. */
++	if (row->key[3] == 0) {
++		r->head = *row;
++		r->have_head = B_TRUE;
++	} else if (!r->have_head || row->key[1] != r->head.key[1] ||
++	    row->key[2] != r->head.key[2]) {
++		return (ENGINE_EINVAL(29));
++	} else if (memcmp(row->data, r->head.data,
++	    8 * sizeof (uint64_t)) != 0 || row->data[14] != 1) {
++		return (ENGINE_EINVAL(30));
++	}
++	if (r->list != NULL)
++		engine_mlist_add(r->list, row);
++	r->count++;
+ 	return (0);
+ }
+ 
+@@ -4278,63 +4352,12 @@ engine_mwalk(engine_mreader_t *r, const engine_mref_t *ref, uint64_t level,
+ 	return (error);
+ }
+ 
+-static int
+-engine_mowners(engine_mreader_t *r, nvlist_t *nv)
+-{
+-	nvlist_t **owners = pr19262_alloc(MAX(1, r->count) * sizeof (*owners),
+-	    KM_SLEEP);
+-	uint_t nr = 0, at = 0;
+-	int error = 0;
+-	while (at < r->count && error == 0) {
+-		uint_t end = at + 1;
+-		engine_mrow_t *row_cur = &r->rows[at];
+-		if (row_cur->key[3] != 0) {
+-			error = ENGINE_EINVAL(29);
+-			break;
+-		}
+-		while (end < r->count &&
+-		    r->rows[end].key[1] == row_cur->key[1] &&
+-		    r->rows[end].key[2] == row_cur->key[2])
+-			end++;
+-		uint64_t *versions = kmem_alloc((end - at) * 8 *
+-		    sizeof (uint64_t), KM_SLEEP);
+-		for (uint_t i = at; i < end; i++) {
+-			if (memcmp(row_cur->data, r->rows[i].data,
+-			    8 * sizeof (uint64_t)) != 0 ||
+-			    (i != at && r->rows[i].data[14] != 1))
+-				error = ENGINE_EINVAL(30);
+-			memcpy(versions + (i - at) * 8, r->rows[i].data + 8,
+-			    8 * sizeof (uint64_t));
+-		}
+-		if (error == 0) {
+-			owners[nr] = fnvlist_alloc();
+-			fnvlist_add_uint64_array(owners[nr], "V",
+-			    row_cur->data, 8);
+-			fnvlist_add_uint64_array(owners[nr], "P", versions,
+-			    (end - at) * 8);
+-			nr++;
+-		}
+-		kmem_free(versions, (end - at) * 8 * sizeof (uint64_t));
+-		at = end;
+-	}
+-	if (error == 0) {
+-		fnvlist_add_nvlist_array(nv, "owners",
+-		    (const nvlist_t * const *)owners, nr);
+-		if (r->tomb_count != 0)
+-			fnvlist_add_uint64_array(nv, "tombstones", r->tombs,
+-			    r->tomb_count * 2);
+-	}
+-	for (uint_t i = 0; i < nr; i++)
+-		fnvlist_free(owners[i]);
+-	kmem_free(owners, MAX(1, r->count) * sizeof (*owners));
+-	return (error);
+-}
+-
+ static int
+ engine_pages_read_once(spa_t *spa, const uberblock_t *ub, nvlist_t **out,
+-	zfs_range_tree_t *seen, boolean_t allocator)
++	zfs_range_tree_t *seen, engine_mlist_t *list)
+ {
+ 	engine_t *engine = spa->spa_reloc;
++	boolean_t allocator = list != NULL;
+ 	if (allocator) {
+ 		int error = engine_pages_manifest(spa);
+ 		if (error != 0)
+@@ -4350,11 +4373,12 @@ engine_pages_read_once(spa_t *spa, const uberblock_t *ub, nvlist_t **out,
+ 	const uint64_t *d = ub->ub_pr19262;
+ 	engine_mreader_t *r = kmem_zalloc(sizeof (*r), KM_SLEEP);
+ 	r->spa = spa;
++	r->list = list;
+ 	r->seen = zfs_range_tree_create(NULL, ZFS_RANGE_SEG64, NULL, 0, 0);
+ 	uint64_t stripe = ENGINE_STORE_PAGE * engine->vd->vdev_children;
+ 	engine_mref_t ref = { .p = d[4] };
+ 	memcpy(&ref.hash, d + 8, sizeof (ref.hash));
+-	char *packed = kmem_alloc(d[7], KM_SLEEP);
++	char *packed = pr19262_alloc(d[7], KM_SLEEP);
+ 	uint64_t offset = 0;
+ 	int error = 0;
+ 	while (error == 0 && ref.p != UINT64_MAX) {
+@@ -4456,8 +4480,6 @@ engine_pages_read_once(spa_t *spa, const uberblock_t *ub, nvlist_t **out,
+ 	}
+ 	if (error == 0 && allocator)
+ 		fnvlist_add_uint64(nv, "page-levels", r->levels);
+-	if (error == 0)
+-		error = engine_mowners(r, nv);
+ 	if (error == 0 && allocator)
+ 		error = engine_pages_control_check(spa, B_FALSE);
+ 	if (error == 0) {
+@@ -4473,25 +4495,27 @@ engine_pages_read_once(spa_t *spa, const uberblock_t *ub, nvlist_t **out,
+ 	} else {
+ 		nvlist_free(nv);
+ 	}
+-	if (r->rows != NULL)
+-		kmem_free(r->rows, r->capacity * sizeof (engine_mrow_t));
+-	if (r->tombs != NULL)
+-		kmem_free(r->tombs, r->tomb_capacity * 2 * sizeof (uint64_t));
++	if (error != 0 && list != NULL)
++		engine_mlist_clear(list);
+ 	zfs_range_tree_vacate(r->seen, NULL, NULL);
+ 	zfs_range_tree_destroy(r->seen);
+ 	kmem_free(r, sizeof (*r));
+ 	return (error);
+ }
+ 
++/*
++ * list: the load of this root, with the allocator's state; its rows go there.
++ * Without it the pages and rows are checked and nothing is kept of them.
++ */
+ static int
+ engine_pages_read(spa_t *spa, const uberblock_t *ub, nvlist_t **out,
+-    zfs_range_tree_t *seen, boolean_t allocator)
++    zfs_range_tree_t *seen, engine_mlist_t *list)
+ {
+ 	engine_t *engine = spa->spa_reloc;
+ 	for (uint_t attempt = 0; attempt < 3; attempt++) {
+ 		int error = engine_pages_read_once(spa, ub, out, seen,
+-		    allocator);
+-		if (error != EAGAIN || !allocator || engine->bitmap != NULL)
++		    list);
++		if (error != EAGAIN || list == NULL || engine->bitmap != NULL)
+ 			return (error);
+ 		/* Nothing has been admitted to the physical allocator yet. */
+ 		engine_pages_clear(engine);
+@@ -5121,15 +5145,15 @@ engine_r02_root(engine_r02_manifest_private_t *m, const uberblock_t *ub,
+ 	engine_t *engine = m->spa->spa_reloc;
+ 	const uint64_t *d = ub->ub_pr19262;
+ 	uint64_t stripe = ENGINE_STORE_PAGE * engine->vd->vdev_children;
+-	if (d[15] < 6 || d[7] == 0 || d[7] > ENGINE_STORE_BYTES ||
+-	    stripe == 0 || d[4] % stripe != 0 || d[4] >= engine->total ||
++	if (d[15] < 6 || !engine_root_bytes(d) || stripe == 0 ||
++	    d[4] % stripe != 0 || d[4] >= engine->total ||
+ 	    stripe > engine->total - d[4])
+ 		return (ENOTSUP);
+ 	engine_mref_t ref = { .p = d[4] };
+ 	memcpy(&ref.hash, d + 8, sizeof (ref.hash));
+ 	zfs_range_tree_t *seen = zfs_range_tree_create(NULL, ZFS_RANGE_SEG64,
+ 	    NULL, 0, 0);
+-	char *packed = kmem_alloc(d[7], KM_SLEEP);
++	char *packed = pr19262_alloc(d[7], KM_SLEEP);
+ 	uint64_t offset = 0, generation = 0;
+ 	int error = 0;
+ 	while (error == 0 && ref.p != UINT64_MAX) {
+@@ -5318,19 +5342,17 @@ engine_r02_manifest_fini(engine_r02_manifest_private_t *m)
+ 	zfs_range_tree_destroy(m->journal);
+ }
+ 
++/* rows: the mirror of a debug ztest (ENGINE_MIRROR), its own on success. */
+ static int
+-engine_pages_install(engine_t *engine, nvlist_t *nv)
++engine_pages_install(engine_t *engine, nvlist_t *nv, uint_t count,
++    engine_mrow_t *rows)
+ {
+ 	uint64_t *tree, generation;
+-	uint_t nt, count;
++	uint_t nt;
+ 	if (nvlist_lookup_uint64_array(nv, "page-tree", &tree, &nt) != 0 ||
+ 	    nt != 6 || nvlist_lookup_uint64(nv, "page-generation",
+ 	    &generation) != 0)
+ 		return (ENGINE_EINVAL(18));
+-	engine_mrow_t *rows;
+-	int error = engine_mrows(engine, nv, &rows, &count);
+-	if (error != 0)
+-		return (error);
+ 	engine_pages_tree_clear(engine);
+ 	memcpy(engine->pages->bits, engine->bitmap, ENGINE_STORE_PAGES);
+ 	engine->pages->free_hint = 0;
+@@ -5342,10 +5364,8 @@ engine_pages_install(engine_t *engine, nvlist_t *nv)
+ 	    &reserved) == 0)
+ 		engine->pages->generation = MAX(generation, reserved);
+ 	engine->pages->live = count;
+-	if (ENGINE_MIRROR) {
++	if (rows != NULL) {
+ 		engine->pages->rows = rows; engine->pages->count = count;
+-	} else {
+-		kmem_free(rows, MAX(1, count) * sizeof (*rows));
+ 	}
+ 	uint64_t levels;
+ 	if (nvlist_lookup_uint64(nv, "page-levels", &levels) == 0)
+diff --git a/module/zfs/vdev_reloc_store.c b/module/zfs/vdev_reloc_store.c
+index 63635c7ff7bc3d2511e4c0c306cd23fb07161d8b..dfd434bac96282ca60b508f0e65514e927b4f7d0 100644
+--- a/module/zfs/vdev_reloc_store.c
++++ b/module/zfs/vdev_reloc_store.c
+@@ -1341,7 +1341,7 @@ engine_store_layout(const uint64_t *d)
+ 		    d[7] <= d[5] * ENGINE_STORE_PAGE);
+ 	uint64_t stripe = d[13] * ENGINE_STORE_PAGE;
+ 	return ((d[15] == 6 || d[15] == 7) && d[5] == 1 &&
+-	    d[7] <= ENGINE_STORE_BYTES &&
++	    engine_root_bytes(d) &&
+ 	    stripe != 0 && d[4] % stripe == 0 && d[4] < d[14] &&
+ 	    stripe <= d[14] - d[4]);
+ }
+@@ -1500,7 +1500,7 @@ engine_store_snapshot(spa_t *spa, const uberblock_t *ub, boolean_t owners)
+ 			s->free_after = ub->ub_txg;
+ 		retired++;
+ 	}
+-	uint64_t *cut = kmem_alloc(MAX(1, retired) * 5 * sizeof (uint64_t),
++	uint64_t *cut = pr19262_alloc(MAX(1, retired) * 5 * sizeof (uint64_t),
+ 	    KM_SLEEP);
+ 	uint_t at = 0;
+ 	for (engine_j_segment_t *s = engine->journal_retired; s != NULL;
+@@ -2054,15 +2054,90 @@ engine_store_validate_virtual(engine_t *engine)
+ 	return (error);
+ }
+ 
++/*
++ * One row of a loaded root (ER-26): a tombstone, the head of an owner, or a
++ * retired version of the owner *ep whose head came before it.
++ */
++static int
++engine_store_decode_row(engine_t *engine, const engine_mrow_t *row,
++    uint64_t txg, boolean_t at_floor, engine_owner_t **ep, uint64_t *dropped)
++{
++	const uint64_t *v = row->data, *p = row->data + 8;
++	boolean_t head = row->key[3] == 0;
++	if (v[6] == 3) {
++		/* A released identity: its journal bindings are folded. */
++		engine_tomb_t *t = kmem_zalloc(sizeof (*t), KM_SLEEP);
++		t->v = row->key[1];
++		t->incarnation = row->key[2];
++		/* Bound to the tail once the chain is recovered. */
++		t->segment = UINT64_MAX;
++		avl_index_t where;
++		if (avl_find(&engine->tombstones, t, &where) != NULL) {
++			kmem_free(t, sizeof (*t));
++			ENGINE_REFUSE(14);
++		}
++		avl_insert(&engine->tombstones, t, where);
++		return (0);
++	}
++	if (head) {
++		if (v[6] > 2 || v[0] >= engine->total || v[1] == 0 ||
++		    v[1] > engine->total - v[0] ||
++		    engine_find(engine, v[0]) != NULL ||
++		    v[7] > txg || v[3] > engine->next_incarnation)
++			ENGINE_REFUSE(16);
++		engine_owner_t *e = engine_owner_alloc(KM_SLEEP);
++		e->v = v[0]; e->size = v[1]; e->allocation_txg = v[2];
++		e->incarnation = v[3]; e->created = v[4];
++		e->catalog_txg = v[7];
++		e->retired_at = v[5]; e->retired = v[6] == 1;
++		e->checkpoint_only = v[6] == 2;
++		if (e->retired)
++			e->retired_txg = txg;
++		avl_add(&engine->owners, e);
++		*ep = e;
++	}
++	engine_owner_t *e = *ep;
++	if (e == NULL || p[3] <= p[4] || p[3] > UINT16_MAX ||
++	    p[3] > engine->vd->vdev_children || p[4] == 0 || p[4] > 3 ||
++	    p[5] > 1 || p[6] > 1 || (!head && p[6] != 1))
++		ENGINE_REFUSE(17);
++	/*
++	 * The floor root itself was fenced: every retired version older than
++	 * its current binding was returned to the physical allocator and may
++	 * be in use again.
++	 */
++	if (!head && at_floor && p[7] < e->cur->generation) {
++		(*dropped)++;
++		return (0);
++	}
++	if (!engine_store_extent(engine, p[0], p[1]))
++		ENGINE_REFUSE(18);
++	engine_version_t *b = engine_version_new(engine, e, p[0], p[1], p[2],
++	    B_TRUE);
++	engine_version_geometry(b, p[3], p[4]);
++	b->retired = p[6];
++	b->ready = p[5]; b->generation = p[7];
++	if (head) {
++		e->cur = b;
++	} else {
++		b->retired_txg = txg;
++	}
++	zfs_range_tree_remove(engine->free, b->p, b->size);
++	if (b->retired || (e->retired && head))
++		engine->retired += b->size;
++	return (0);
++}
++
++/* rows: consumed, a piece at a time; the caller clears what an error left. */
+ static int
+-engine_store_decode(spa_t *spa, const uberblock_t *ub, nvlist_t *nv)
++engine_store_decode(spa_t *spa, const uberblock_t *ub, nvlist_t *nv,
++    engine_mlist_t *rows)
+ {
+ 	engine_t *engine = spa->spa_reloc;
+ 	uint64_t txg, pool, top, *mos, *g, *state, *legacy, *journal;
+ 	uint64_t *checkpoint;
+-	uint_t nm, ng, ns, nl, nr, nb, nj, nc;
++	uint_t nm, ng, ns, nl, nb, nj, nc;
+ 	uchar_t *bitmap;
+-	nvlist_t **rows;
+ 	if (nvlist_lookup_uint64(nv, "txg", &txg) != 0 ||
+ 	    nvlist_lookup_uint64(nv, "pool", &pool) != 0 ||
+ 	    nvlist_lookup_uint64(nv, "top", &top) != 0 ||
+@@ -2070,7 +2145,6 @@ engine_store_decode(spa_t *spa, const uberblock_t *ub, nvlist_t *nv)
+ 	    nvlist_lookup_uint64_array(nv, "geometry", &g, &ng) != 0 ||
+ 	    nvlist_lookup_uint64_array(nv, "state", &state, &ns) != 0 ||
+ 	    nvlist_lookup_uint64_array(nv, "legacy", &legacy, &nl) != 0 ||
+-	    nvlist_lookup_nvlist_array(nv, "owners", &rows, &nr) != 0 ||
+ 	    nvlist_lookup_byte_array(nv, "bitmap", &bitmap, &nb) != 0)
+ 		ENGINE_REFUSE(2);
+ 	if (nvlist_lookup_uint64_array(nv, "journal", &journal, &nj) != 0 ||
+@@ -2099,9 +2173,7 @@ engine_store_decode(spa_t *spa, const uberblock_t *ub, nvlist_t *nv)
+ 	    g[2] != engine->vd->vdev_ashift ||
+ 	    g[3] != engine->vd->vdev_children ||
+ 	    g[4] != engine->arena || g[5] != engine->arena_bytes ||
+-	    nb != ENGINE_STORE_PAGES || nl % 2 != 0 ||
+-	    nr > (engine->store_codec >= 6 ?
+-	    engine_pages_row_limit(engine) : 50000))
++	    nb != ENGINE_STORE_PAGES || nl % 2 != 0)
+ 		ENGINE_REFUSE(6);
+ 	for (uint64_t i = 0; i < ENGINE_STORE_PAGES; i++)
+ 		if (bitmap[i] > 1 || (ub->ub_pr19262[15] == 5 &&
+@@ -2194,26 +2266,6 @@ engine_store_decode(spa_t *spa, const uberblock_t *ub, nvlist_t *nv)
+ 		zfs_range_tree_remove(engine->free, legacy[i], legacy[i + 1]);
+ 		zfs_range_tree_add(engine->legacy, legacy[i], legacy[i + 1]);
+ 	}
+-	/* Released owner identities: their journal bindings are folded. */
+-	uint64_t *tombs;
+-	uint_t nt;
+-	if (nvlist_lookup_uint64_array(nv, "tombstones", &tombs, &nt) == 0) {
+-		if (nt % 2 != 0)
+-			ENGINE_REFUSE(13);
+-		for (uint_t i = 0; i < nt; i += 2) {
+-			engine_tomb_t *t = kmem_zalloc(sizeof (*t), KM_SLEEP);
+-			t->v = tombs[i];
+-			t->incarnation = tombs[i + 1];
+-			/* Bound to the tail once the chain is recovered. */
+-			t->segment = UINT64_MAX;
+-			avl_index_t where;
+-			if (avl_find(&engine->tombstones, t, &where) != NULL) {
+-				kmem_free(t, sizeof (*t));
+-				ENGINE_REFUSE(14);
+-			}
+-			avl_insert(&engine->tombstones, t, where);
+-		}
+-	}
+ 	/* Older images list the rows past the last metaslab as legacy. */
+ 	engine->unusable = zfs_range_tree_create(NULL, ZFS_RANGE_SEG64,
+ 	    NULL, 0, 0);
+@@ -2229,58 +2281,14 @@ engine_store_decode(spa_t *spa, const uberblock_t *ub, nvlist_t *nv)
+ 		zfs_range_tree_add(engine->unusable, covered,
+ 		    engine->total - covered);
+ 	}
+-	for (uint_t i = 0; i < nr; i++) {
+-		uint64_t *v, *p;
+-		uint_t nv, np;
+-		if (nvlist_lookup_uint64_array(rows[i], "V", &v, &nv) != 0 ||
+-		    nvlist_lookup_uint64_array(rows[i], "P", &p, &np) != 0 ||
+-		    nv != 8 || np == 0 || np % 8 != 0 || v[6] > 2 ||
+-		    v[0] >= engine->total || v[1] == 0 ||
+-		    v[1] > engine->total - v[0] || engine_find(engine, v[0]) !=
+-		    NULL ||
+-		    v[7] > txg || v[3] > engine->next_incarnation)
+-			ENGINE_REFUSE(16);
+-		engine_owner_t *e = engine_owner_alloc(KM_SLEEP);
+-		e->v = v[0]; e->size = v[1]; e->allocation_txg = v[2];
+-		e->incarnation = v[3]; e->created = v[4];
+-		e->catalog_txg = v[7];
+-		e->retired_at = v[5]; e->retired = v[6] == 1;
+-		e->checkpoint_only = v[6] == 2;
+-		if (e->retired)
+-			e->retired_txg = txg;
+-		avl_add(&engine->owners, e);
+-		for (uint_t j = 0; j < np; j += 8) {
+-			if (p[j + 3] <= p[j + 4] ||
+-			    p[j + 3] > UINT16_MAX ||
+-			    p[j + 3] > engine->vd->vdev_children ||
+-			    p[j + 4] == 0 || p[j + 4] > 3 ||
+-			    p[j + 5] > 1 || p[j + 6] > 1 ||
+-			    (j != 0 && p[j + 6] != 1))
+-				ENGINE_REFUSE(17);
+-			/*
+-			 * The floor root itself was fenced: every retired
+-			 * version older than its current binding was returned
+-			 * to the physical allocator and may be in use again.
+-			 */
+-			if (j != 0 && at_floor && p[j + 7] < p[7]) {
+-				dropped++;
+-				continue;
+-			}
+-			if (!engine_store_extent(engine, p[j], p[j + 1]))
+-				ENGINE_REFUSE(18);
+-			engine_version_t *b = engine_version_new(engine, e,
+-			    p[j],
+-			    p[j + 1], p[j + 2], B_TRUE);
+-			engine_version_geometry(b, p[j + 3], p[j + 4]);
+-			b->retired = p[j + 6];
+-			b->ready = p[j + 5]; b->generation = p[j + 7];
+-			if (j != 0)
+-				b->retired_txg = txg;
+-			if (j == 0)
+-				e->cur = b;
+-			zfs_range_tree_remove(engine->free, b->p, b->size);
+-			if (b->retired || (e->retired && j == 0))
+-				engine->retired += b->size;
++	engine_owner_t *e = NULL;
++	for (engine_mpiece_t *m = rows->first; m != NULL;
++	    m = engine_mlist_shift(rows)) {
++		for (uint_t i = 0; i < m->count; i++) {
++			int error = engine_store_decode_row(engine, &m->rows[i],
++			    txg, at_floor, &e, &dropped);
++			if (error != 0)
++				return (error);
+ 		}
+ 	}
+ 	if (dropped != 0)
+@@ -2368,7 +2376,7 @@ engine_root_read(engine_root_graph_t *g, const uberblock_t *ub)
+ 	nvlist_t *nv = NULL;
+ 	if (d[15] >= 6)
+ 		error = engine_pages_read(g->spa, ub, &nv,
+-		    g->occupied, B_FALSE);
++		    g->occupied, NULL);
+ 	abd_t *abd = d[15] == 5 ?
+ 	    abd_alloc_linear(d[5] * ENGINE_STORE_PAGE, B_TRUE) : NULL;
+ 	for (uint_t c = 0; d[15] == 5 && c < engine->vd->vdev_children; c++) {
+@@ -2701,9 +2709,10 @@ pr19262_engine_store_load(spa_t *spa, const uberblock_t *ub)
+ 	    abd_alloc_for_io(d[5] * ENGINE_STORE_PAGE, B_TRUE) : NULL;
+ 	int error = ECKSUM;
+ 	nvlist_t *nv = NULL;
++	engine_mlist_t rows = { NULL };
+ 	spa_config_enter(spa, SCL_ZIO, FTAG, RW_READER);
+ 	if (d[15] >= 6) {
+-		error = engine_pages_read(spa, ub, &nv, NULL, B_TRUE);
++		error = engine_pages_read(spa, ub, &nv, NULL, &rows);
+ 	}
+ 	for (uint64_t i = 0; d[15] == 5 && i < vd->vdev_children; i++) {
+ 		if (engine_store_io(vd->vdev_child[i], d[4], d[5],
+@@ -2721,6 +2730,12 @@ pr19262_engine_store_load(spa_t *spa, const uberblock_t *ub)
+ 	spa_config_exit(spa, SCL_ZIO, FTAG);
+ 	if (abd != NULL)
+ 		abd_free(abd);
++	if (error == 0 && d[15] == 5)
++		error = engine_mlist_unpacked(&rows, nv);
++	uint64_t count = rows.count;
++	engine_mrow_t *mirror = NULL;
++	if (error == 0 && ENGINE_MIRROR && d[15] >= 6)
++		mirror = engine_mlist_copy(&rows);
+ 	mutex_enter(&engine->lock);
+ 	/* Roots below the durable floor may reference reused backing. */
+ 	if (error == 0 && d[15] >= 6 && ub->ub_txg < engine->pages->floor) {
+@@ -2734,9 +2749,12 @@ pr19262_engine_store_load(spa_t *spa, const uberblock_t *ub)
+ 	    pr19262_vdev_certified_parity(vd) > engine->pages->certified)
+ 		error = ENGINE_EINVAL(101);
+ 	if (error == 0)
+-		error = engine_store_decode(spa, ub, nv);
++		error = engine_store_decode(spa, ub, nv, &rows);
++	engine_mlist_clear(&rows);
+ 	if (error == 0 && d[15] >= 6)
+-		error = engine_pages_install(engine, nv);
++		error = engine_pages_install(engine, nv, count, mirror);
++	if (error != 0 && mirror != NULL)
++		kmem_free(mirror, MAX(1, count) * sizeof (*mirror));
+ 	nvlist_free(nv);
+ 	if (error == 0) {
+ 		engine->persistent = B_TRUE;
