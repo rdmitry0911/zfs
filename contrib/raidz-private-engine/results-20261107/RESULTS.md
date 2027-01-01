@@ -1,3 +1,5 @@
+> **Warning, 1 January 2027: do not start this engine on a machine or a pool that you need.** Known faults and what to do: [known-faults-20270101](../known-faults-20270101/README.md).
+
 # Private online parity-conversion engine for PR #19262: validation results, 5-13 November 2026
 
 **Status.** The engine is a private prototype. It is not proposed for merge, and nothing here is a
